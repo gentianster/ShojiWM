@@ -12,11 +12,11 @@ use tracing::warn;
 
 use shojiwm_lib::{
     runtime_api::{
-        ConfigRuntime, DecorationRequest, EffectRequest, InputRequest, LaunchContext,
-        RuntimeError, RuntimeEvent, RuntimeLauncher, RuntimeReply, RuntimeRequest,
-        WindowRequest, WorkspaceRequest, cli::ArgSpec,
+        ConfigRuntime, DecorationRequest, EffectRequest, GpuRequest, InputRequest, LaunchContext,
+        RuntimeError, RuntimeEvent, RuntimeLauncher, RuntimeReply, RuntimeRequest, WindowRequest,
+        WorkspaceRequest, cli::ArgSpec,
     },
-    ssd::DecorationEvaluator,
+    ssd::{DecorationEvaluator, WindowDecorationDecisionSnapshot},
 };
 
 pub use evaluator::EmbeddedDecorationEvaluator;
@@ -116,6 +116,16 @@ impl ConfigRuntime for TypeScriptRuntime {
                 DecorationRequest::Policy { window, context } => RuntimeReply::DecorationPolicy(
                     evaluator.window_decoration_policy(window, context)?,
                 ),
+                DecorationRequest::KdeDefaultMode { client } => {
+                    match evaluator.kde_default_decoration_mode(client)? {
+                        Some(mode) => {
+                            RuntimeReply::DecorationPolicy(WindowDecorationDecisionSnapshot {
+                                mode,
+                            })
+                        }
+                        None => RuntimeReply::Unhandled,
+                    }
+                }
                 DecorationRequest::InvokeHandler {
                     window_id,
                     handler_id,
@@ -180,18 +190,25 @@ impl ConfigRuntime for TypeScriptRuntime {
                 EffectRequest::Layers {
                     output_name,
                     layers,
-                } => RuntimeReply::LayerEffects(
-                    evaluator.evaluate_layer_effects(output_name, layers, now)?,
-                ),
+                } => RuntimeReply::LayerEffects(evaluator.evaluate_layer_effects(
+                    output_name,
+                    layers,
+                    now,
+                )?),
                 EffectRequest::Popups {
                     output_name,
                     popups,
-                } => RuntimeReply::PopupEffects(
-                    evaluator.evaluate_popup_effects(output_name, popups, now)?,
-                ),
+                } => RuntimeReply::PopupEffects(evaluator.evaluate_popup_effects(
+                    output_name,
+                    popups,
+                    now,
+                )?),
             },
             RuntimeRequest::Workspace(WorkspaceRequest::Activate(event)) => {
                 RuntimeReply::Handler(Box::new(evaluator.workspace_activate(event, now)?))
+            }
+            RuntimeRequest::Gpu(GpuRequest::SelectRender { gpus }) => {
+                RuntimeReply::RenderGpu(evaluator.select_render_gpu(gpus)?)
             }
         };
         evaluator.forward_published_state();
@@ -206,8 +223,17 @@ impl ConfigRuntime for TypeScriptRuntime {
             RuntimeEvent::KeyboardLayout(layout) => {
                 self.evaluator.set_keyboard_layout(layout);
             }
+            RuntimeEvent::LidSwitch(lid) => self.evaluator.set_lid_switch(lid),
+            RuntimeEvent::PowerState(state) => self.evaluator.set_power_state(state),
+            RuntimeEvent::GpuState(gpus) => self.evaluator.set_gpu_state(gpus),
+            RuntimeEvent::Resume(resume) => self.evaluator.push_resume(resume),
+            RuntimeEvent::KeyboardFocus(focus) => self.evaluator.set_keyboard_focus(focus),
+            // The TypeScript API has no lock key state.
+            RuntimeEvent::KeyboardLocks(_) => {}
             RuntimeEvent::PointerMove(event) => self.evaluator.pointer_move_async(event, now),
             RuntimeEvent::GestureSwipe(event) => self.evaluator.gesture_swipe_async(event, now),
+            // The TypeScript API has no pinch hook.
+            RuntimeEvent::GesturePinch(_) => {}
         }
     }
 
@@ -248,10 +274,8 @@ mod tests {
             .join("../..")
             .canonicalize()
             .expect("repository root should exist");
-        let test_dir = std::env::temp_dir().join(format!(
-            "shojiwm-runtime-api-test-{}",
-            std::process::id()
-        ));
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-runtime-api-test-{}", std::process::id()));
         std::fs::create_dir_all(&test_dir).expect("test directory should be created");
         let config_path = test_dir.join("config.tsx");
         let write_config = |extra_binding: bool| {
@@ -296,9 +320,13 @@ COMPOSITOR.window.composition = (window) => <Label text={{window.title}} />;
         assert_eq!(key_binding_ids(&host), Some(vec!["first".to_string()]));
 
         let window = shojiwm_lib::ssd::WaylandWindowSnapshot {
+            pid: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
+            foreign_toplevel_id: None,
+            tag: None,
+            content_type: None,
             id: "w1".into(),
             title: "hello".into(),
             app_id: Some("test".into()),
@@ -335,6 +363,245 @@ COMPOSITOR.window.composition = (window) => <Label text={{window.title}} />;
         assert_eq!(
             key_binding_ids(&host),
             Some(vec!["first".to_string(), "second".to_string()])
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    /// A window's `ext-foreign-toplevel-list-v1` identifier reaches the config
+    /// once the compositor has one.
+    #[test]
+    fn typescript_runtime_exposes_foreign_toplevel_id() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repository root should exist");
+        let test_dir = std::env::temp_dir().join(format!(
+            "shojiwm-foreign-toplevel-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&test_dir).expect("test directory should be created");
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label, computed } from "shoji_wm";
+COMPOSITOR.window.composition = (window) => (
+  <Label text={computed(() => window.foreignToplevelId.value ?? "unmapped")} />
+);
+"#,
+        )
+        .expect("test config should be written");
+        let args = CommonArgs::parse(
+            &[
+                "--dev".to_string(),
+                "--config".to_string(),
+                config_path.display().to_string(),
+                "--runtime-dir".to_string(),
+                repository_root.display().to_string(),
+            ],
+            TypeScriptLauncher.extra_args(),
+        );
+        let mut runtime =
+            shojiwm_lib::runtime_api::RuntimeBoot::new(Box::new(TypeScriptLauncher), &args)
+                .launch(RuntimeHost::detached());
+        runtime.preload().expect("config should preload");
+        runtime.enable().expect("config should enable");
+
+        let mut window = shojiwm_lib::ssd::WaylandWindowSnapshot {
+            tag: None,
+            content_type: None,
+            output_name: None,
+            plasma: None,
+            minimized_geometry: None,
+            foreign_toplevel_id: None,
+            pid: None,
+            id: "w1".into(),
+            title: "hello".into(),
+            app_id: Some("test".into()),
+            position: Default::default(),
+            rect: Default::default(),
+            is_focused: true,
+            is_floating: true,
+            is_maximized: false,
+            is_fullscreen: false,
+            is_xwayland: false,
+            decoration: Default::default(),
+            size_constraints: Default::default(),
+            is_resizable: true,
+            is_transient: false,
+            parent_id: None,
+            icon: None,
+            interaction: Default::default(),
+        };
+        let label = |runtime: &mut shojiwm_lib::runtime_api::RuntimeHandle,
+                     window: &shojiwm_lib::ssd::WaylandWindowSnapshot,
+                     now: u64| {
+            match runtime
+                .evaluate_window(window, now)
+                .expect("window should evaluate")
+                .node
+                .kind
+            {
+                shojiwm_lib::ssd::DecorationNodeKind::Label(label) => label.text,
+                other => panic!("expected a label, got {other:?}"),
+            }
+        };
+        assert_eq!(label(&mut runtime, &window, 1), "unmapped");
+        window.foreign_toplevel_id = Some("Zq3f8Kx0".into());
+        assert_eq!(label(&mut runtime, &window, 2), "Zq3f8Kx0");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn typescript_runtime_exposes_client_pid() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repository root should exist");
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-client-pid-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).expect("test directory should be created");
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = (window) => (
+  <Label text={String(window.pid ?? "unknown")} />
+);
+"#,
+        )
+        .expect("test config should be written");
+        let args = CommonArgs::parse(
+            &[
+                "--dev".to_string(),
+                "--config".to_string(),
+                config_path.display().to_string(),
+                "--runtime-dir".to_string(),
+                repository_root.display().to_string(),
+            ],
+            TypeScriptLauncher.extra_args(),
+        );
+        let mut runtime =
+            shojiwm_lib::runtime_api::RuntimeBoot::new(Box::new(TypeScriptLauncher), &args)
+                .launch(RuntimeHost::detached());
+        runtime.preload().expect("config should preload");
+        runtime.enable().expect("config should enable");
+
+        let window = shojiwm_lib::ssd::WaylandWindowSnapshot {
+            pid: Some(4242),
+            tag: None,
+            content_type: None,
+            foreign_toplevel_id: None,
+            output_name: None,
+            plasma: None,
+            minimized_geometry: None,
+            id: "w1".into(),
+            title: "hello".into(),
+            app_id: Some("test".into()),
+            position: Default::default(),
+            rect: Default::default(),
+            is_focused: true,
+            is_floating: true,
+            is_maximized: false,
+            is_fullscreen: false,
+            is_xwayland: false,
+            decoration: Default::default(),
+            size_constraints: Default::default(),
+            is_resizable: true,
+            is_transient: false,
+            parent_id: None,
+            icon: None,
+            interaction: Default::default(),
+        };
+        let label = |runtime: &mut shojiwm_lib::runtime_api::RuntimeHandle,
+                     window: &shojiwm_lib::ssd::WaylandWindowSnapshot,
+                     now: u64| {
+            match runtime
+                .evaluate_window(window, now)
+                .expect("window should evaluate")
+                .node
+                .kind
+            {
+                shojiwm_lib::ssd::DecorationNodeKind::Label(label) => label.text,
+                other => panic!("expected a label, got {other:?}"),
+            }
+        };
+        assert_eq!(label(&mut runtime, &window, 1), "4242");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    /// `locked`, `repeat`, `transparent` and `nonConsuming` reach the compositor with the
+    /// binding, and are left off when not asked for.
+    #[test]
+    fn typescript_runtime_sends_key_binding_options() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repository root should exist");
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-key-options-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).expect("test directory should be created");
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.key.bind("louder", "XF86AudioRaiseVolume", () => {}, { locked: true, repeat: true });
+COMPOSITOR.key.bind("plain", "Super+T", () => {});
+COMPOSITOR.key.bind("commit", "Alt", () => {}, { on: "release", transparent: true });
+COMPOSITOR.key.bind("peek", "MouseLeft", () => {}, { nonConsuming: true });
+COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
+"#,
+        )
+        .expect("test config should be written");
+        let args = CommonArgs::parse(
+            &[
+                "--dev".to_string(),
+                "--config".to_string(),
+                config_path.display().to_string(),
+                "--runtime-dir".to_string(),
+                repository_root.display().to_string(),
+            ],
+            TypeScriptLauncher.extra_args(),
+        );
+        let host = RuntimeHost::detached();
+        let mut runtime =
+            shojiwm_lib::runtime_api::RuntimeBoot::new(Box::new(TypeScriptLauncher), &args)
+                .launch(host.clone());
+        runtime.preload().expect("config should preload");
+        runtime.enable().expect("config should enable");
+
+        let entries = std::iter::from_fn(|| host.pop())
+            .filter_map(|message| match message {
+                HostMessage::KeyBindings(update) => Some(update.entries),
+                _ => None,
+            })
+            .last()
+            .expect("key bindings should be sent");
+        let flags = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.as_str(),
+                    entry.locked,
+                    entry.repeat,
+                    entry.transparent,
+                    entry.non_consuming,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            flags,
+            [
+                ("commit", false, false, true, false),
+                ("louder", true, true, false, false),
+                ("peek", false, false, false, true),
+                ("plain", false, false, false, false),
+            ]
         );
 
         let _ = std::fs::remove_dir_all(&test_dir);
@@ -446,12 +713,15 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 
-    /// `COMPOSITOR.cursor`: setPosition reaches the host at once, getPosition
-    /// reads what the compositor published, the app lock settings ride the
-    /// pointer config, and a tap's `within` reaches the key binding entry.
+    /// `COMPOSITOR.cursor`: setPosition and setTransform reach the host at
+    /// once, getPosition reads what the compositor published, the app lock
+    /// settings ride the pointer config, and a tap's `within` reaches the key
+    /// binding entry.
     #[test]
     fn typescript_runtime_controls_the_cursor() {
-        use shojiwm_lib::cursor::{CursorPositionSnapshot, RuntimeCursorPositionTarget};
+        use shojiwm_lib::cursor::{
+            CursorPositionSnapshot, CursorTransform, RuntimeCursorPositionTarget,
+        };
         use shojiwm_lib::runtime_pointer_region::PointerRegionAnchor;
 
         let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -480,6 +750,8 @@ COMPOSITOR.key.bind("warp", "Super+W", () => {
   COMPOSITOR.cursor.setPosition({ output: "eDP-1", anchor: "bottom-right", offset: { x: -10 } });
   COMPOSITOR.cursor.setPosition({ x: 5, y: 6 });
   COMPOSITOR.cursor.setAppLockIgnored(true);
+  COMPOSITOR.cursor.setTransform({ rotate: 90, scaleX: 2, scaleAxis: 45 });
+  COMPOSITOR.cursor.setTransform(null);
 });
 COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
 "#,
@@ -536,9 +808,11 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
         let mut targets = Vec::new();
         let mut ids = Vec::new();
         let mut ignored = None;
+        let mut transforms = Vec::new();
         while let Some(message) = host.pop() {
             match message {
                 HostMessage::CursorPosition(target) => targets.push(target),
+                HostMessage::CursorTransform(transform) => transforms.push(transform),
                 HostMessage::KeyBindings(update) => {
                     ids = update.entries.into_iter().map(|entry| entry.id).collect();
                 }
@@ -562,6 +836,18 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
             ]
         );
         assert_eq!(ignored, Some(true));
+        assert_eq!(
+            transforms,
+            vec![
+                Some(CursorTransform {
+                    rotate: 90.0,
+                    scale_x: 2.0,
+                    scale_y: 1.0,
+                    scale_axis: 45.0,
+                }),
+                None,
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }
@@ -574,8 +860,8 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
     fn typescript_runtime_draws_drag_views() {
         use shojiwm_lib::cursor::CursorOverride;
         use shojiwm_lib::dnd::{
-            DndEventSnapshot, DragAction, DragActions, DragDevice, DragEndKind,
-            DragIconSnapshot, DragPoint, DragSnapshot, DragViewAnchor, DragViewCommand,
+            DndEventSnapshot, DragAction, DragActions, DragDevice, DragEndKind, DragIconSnapshot,
+            DragPoint, DragSnapshot, DragViewAnchor, DragViewCommand,
         };
         use shojiwm_lib::ssd::{DecorationNode, DecorationNodeKind};
 
@@ -583,22 +869,23 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
             matches(node) || node.children.iter().any(|child| find(child, matches))
         }
         fn label(node: &DecorationNode, text: &str) -> bool {
-            find(node, &|node| {
-                matches!(&node.kind, DecorationNodeKind::Label(label) if label.text == text)
-            })
+            find(
+                node,
+                &|node| matches!(&node.kind, DecorationNodeKind::Label(label) if label.text == text),
+            )
         }
         fn slot(node: &DecorationNode) -> bool {
-            find(node, &|node| matches!(node.kind, DecorationNodeKind::WindowSlot))
+            find(node, &|node| {
+                matches!(node.kind, DecorationNodeKind::WindowSlot)
+            })
         }
 
         let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
             .expect("repository root should exist");
-        let test_dir = std::env::temp_dir().join(format!(
-            "shojiwm-drag-view-test-{}",
-            std::process::id()
-        ));
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-drag-view-test-{}", std::process::id()));
         std::fs::create_dir_all(&test_dir).expect("test directory should be created");
         let config_path = test_dir.join("config.tsx");
         std::fs::write(
@@ -694,10 +981,19 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
                 }),
             },
         };
-        assert!(runtime.dnd_event(&start, 1).expect("start should be delivered").invoked);
+        assert!(
+            runtime
+                .dnd_event(&start, 1)
+                .expect("start should be delivered")
+                .invoked
+        );
         let shown = commands(&host);
         let view_id = match shown.first() {
-            Some(DragViewCommand::Show { view_id, drag_id: 9, max_linger_ms: Some(5000) }) => *view_id,
+            Some(DragViewCommand::Show {
+                view_id,
+                drag_id: 9,
+                max_linger_ms: Some(5000),
+            }) => *view_id,
             other => panic!("expected the view to be shown first: {other:?}"),
         };
         assert!(shown.iter().any(|command| matches!(
@@ -711,12 +1007,18 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
         let content = shown
             .iter()
             .find_map(|command| match command {
-                DragViewCommand::Content { content: Some(node), .. } => Some(node.clone()),
+                DragViewCommand::Content {
+                    content: Some(node),
+                    ..
+                } => Some(node.clone()),
                 _ => None,
             })
             .expect("the content should be sent");
         assert!(slot(&content), "the icon goes in a window slot");
-        assert!(!label(&content, "no icon"), "the fallback is not drawn with an icon");
+        assert!(
+            !label(&content, "no icon"),
+            "the fallback is not drawn with an icon"
+        );
 
         let update = DndEventSnapshot::Update {
             drag_id: 9,
@@ -729,7 +1031,9 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
                 offset_y: -5,
             }),
         };
-        runtime.dnd_event(&update, 2).expect("update should be delivered");
+        runtime
+            .dnd_event(&update, 2)
+            .expect("update should be delivered");
         let updated = commands(&host);
         assert!(updated.iter().any(|command| matches!(
             command,
@@ -760,9 +1064,13 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
         let mut runtime =
             RuntimeHandle::new("none", Box::new(NullRuntime), RuntimeHost::detached());
         let window = shojiwm_lib::ssd::WaylandWindowSnapshot {
+            pid: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
+            foreign_toplevel_id: None,
+            tag: None,
+            content_type: None,
             id: "w1".into(),
             title: "hello".into(),
             app_id: None,
@@ -784,7 +1092,13 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
         runtime
             .evaluate_window(&window, 0)
             .expect("static decoration should be used");
-        assert!(runtime.scheduler_tick(0.0).unwrap().next_poll_in_ms.is_none());
+        assert!(
+            runtime
+                .scheduler_tick(0.0)
+                .unwrap()
+                .next_poll_in_ms
+                .is_none()
+        );
         assert!(!runtime.invoke_key_binding("any", 0).unwrap().invoked);
         assert!(matches!(
             runtime.reload(),

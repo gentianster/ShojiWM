@@ -24,7 +24,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::server::{
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
-use crate::{backend::tty::capture_live_snapshot_for_close, state::ShojiWM};
+use crate::{backend::capture_live_snapshot_for_close, state::ShojiWM};
 
 #[derive(Clone)]
 pub struct WlrForeignToplevelHandle {
@@ -264,6 +264,36 @@ impl WlrForeignToplevelHandle {
         }
     }
 
+    /// Remember a `wl_output` its client bound after this toplevel was
+    /// announced to it, so output_enter can name that output.
+    fn add_output_resource(&self, name: &str, wl_output: &WlOutput) {
+        let Some(client_id) = wl_output.client().map(|client| client.id()) else {
+            return;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        retain_live_instances(&mut inner);
+        for instance in &mut inner.instances {
+            let same_client = instance
+                .resource
+                .upgrade()
+                .ok()
+                .and_then(|resource| resource.client())
+                .is_some_and(|client| client.id() == client_id);
+            if !same_client || cached_output_resource(&instance.output_resources, name).is_some() {
+                continue;
+            }
+            instance
+                .output_resources
+                .retain(|output| output.name != name);
+            instance
+                .output_resources
+                .push(WlrForeignToplevelOutputResource {
+                    name: name.to_owned(),
+                    resource: wl_output.downgrade(),
+                });
+        }
+    }
+
     fn send_closed(&self) {
         let resources = {
             let mut inner = self.inner.lock().unwrap();
@@ -401,21 +431,28 @@ fn update_outputs_for_instance(
     output_resources: &[WlrForeignToplevelOutputResource],
     entered_outputs: &mut Vec<String>,
 ) -> bool {
-    if entered_outputs == desired_names {
+    // Only outputs the client has bound can be entered. The others are entered
+    // once it binds them (see `wlr_foreign_toplevel_output_bound`).
+    let reachable: Vec<String> = desired_names
+        .iter()
+        .filter(|name| cached_output_resource(output_resources, name).is_some())
+        .cloned()
+        .collect();
+    if *entered_outputs == reachable {
         return false;
     }
 
-    for entered_name in entered_outputs.clone() {
-        if desired_names.iter().any(|name| name == &entered_name) {
+    for entered_name in entered_outputs.iter() {
+        if reachable.iter().any(|name| name == entered_name) {
             continue;
         }
-        let Some(wl_output) = cached_output_resource(output_resources, &entered_name) else {
+        let Some(wl_output) = cached_output_resource(output_resources, entered_name) else {
             continue;
         };
         resource.output_leave(&wl_output);
     }
 
-    for name in desired_names {
+    for name in &reachable {
         if entered_outputs.iter().any(|entered| entered == name) {
             continue;
         }
@@ -425,12 +462,9 @@ fn update_outputs_for_instance(
         resource.output_enter(&wl_output);
     }
 
-    let changed = entered_outputs != desired_names;
-    if changed {
-        *entered_outputs = desired_names.to_vec();
-        resource.done();
-    }
-    changed
+    *entered_outputs = reachable;
+    resource.done();
+    true
 }
 
 fn cached_output_resource(
@@ -510,7 +544,7 @@ impl WlrForeignToplevelManagerState {
         handle
     }
 
-    fn handle_for_window_id(&self, window_id: &str) -> Option<WlrForeignToplevelHandle> {
+    pub(crate) fn handle_for_window_id(&self, window_id: &str) -> Option<WlrForeignToplevelHandle> {
         self.handles
             .iter()
             .find(|handle| handle.window_id() == window_id && !handle.is_closed())
@@ -733,7 +767,14 @@ fn states_for_snapshot(
     if minimized {
         states.push(WlrToplevelState::Minimized);
     }
-    if snapshot.is_focused {
+    if snapshot.is_focused && !minimized {
+        // `is_focused` is "which window counts as active", which stays on a
+        // window whose minimize left nothing else to take the keyboard (all
+        // windows minimized). A minimized window cannot hold the keyboard, and
+        // the stale `Activated` left taskbars that toggle on it — `if
+        // activated minimize() else activate()` — minimizing the already
+        // minimized window forever. Mirrors the xdg-side deactivation of idle
+        // windows in `ShojiWM::sync_window_activated_states`.
         states.push(WlrToplevelState::Activated);
     }
     if snapshot.is_fullscreen {
@@ -799,6 +840,27 @@ impl ShojiWM {
             };
             let snapshot = self.snapshot_window(&window);
             self.sync_wlr_handle_from_snapshot(&window, &handle, &snapshot);
+        }
+    }
+
+    /// A client may bind the manager before `wl_output` (the registry lists
+    /// it first), and then its toplevels were announced with no output to
+    /// enter. Enter the ones on `output` now that the client can be told.
+    pub fn wlr_foreign_toplevel_output_bound(&mut self, output: &Output, wl_output: &WlOutput) {
+        let name = output.name();
+        for handle in &self.wlr_foreign_toplevel_manager_state.handles {
+            handle.add_output_resource(&name, wl_output);
+        }
+        let windows: Vec<_> = self.space.elements().cloned().collect();
+        for window in windows {
+            let Some(handle) = window
+                .user_data()
+                .get::<WlrForeignToplevelHandle>()
+                .cloned()
+            else {
+                continue;
+            };
+            handle.send_outputs(&self.wlr_outputs_for_window(&window));
         }
     }
 
@@ -988,10 +1050,7 @@ impl ShojiWM {
         // it or anything the handler focuses instead.
         self.note_window_user_input(window);
         let previous = std::mem::replace(&mut self.user_input_in_flight, true);
-        self.request_window_activate(
-            window,
-            crate::ssd::WindowActivateRequestSourceSnapshot::Api,
-        );
+        self.request_window_activate(window, crate::ssd::WindowActivateRequestSourceSnapshot::Api);
         self.user_input_in_flight = previous;
     }
 
@@ -1154,4 +1213,64 @@ macro_rules! delegate_wlr_foreign_toplevel {
             );
         };
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssd::{
+        DecorationInteractionSnapshot, WaylandWindowSnapshot, WindowPositionSnapshot,
+    };
+
+    fn snapshot(is_focused: bool) -> WaylandWindowSnapshot {
+        WaylandWindowSnapshot {
+            output_name: None,
+            plasma: None,
+            minimized_geometry: None,
+            foreign_toplevel_id: None,
+            tag: None,
+            pid: None,
+            content_type: None,
+            id: "w".into(),
+            title: "w".into(),
+            app_id: Some("app".into()),
+            position: WindowPositionSnapshot::default(),
+            rect: WindowPositionSnapshot::default(),
+            is_focused,
+            is_floating: true,
+            is_maximized: false,
+            is_fullscreen: false,
+            is_xwayland: false,
+            decoration: Default::default(),
+            size_constraints: Default::default(),
+            is_resizable: true,
+            is_transient: false,
+            parent_id: None,
+            icon: None,
+            interaction: DecorationInteractionSnapshot::default(),
+        }
+    }
+
+    // A minimized window that kept the activation (nothing else took the
+    // keyboard) must not be advertised `Activated`, or taskbars toggling on
+    // it keep minimizing the already minimized window.
+    #[test]
+    fn minimized_window_is_not_activated() {
+        let states = states_for_snapshot(&snapshot(true), true);
+        assert!(states.contains(&WlrToplevelState::Minimized));
+        assert!(!states.contains(&WlrToplevelState::Activated));
+    }
+
+    #[test]
+    fn focused_window_is_activated() {
+        let states = states_for_snapshot(&snapshot(true), false);
+        assert!(states.contains(&WlrToplevelState::Activated));
+        assert!(!states.contains(&WlrToplevelState::Minimized));
+    }
+
+    #[test]
+    fn unfocused_window_is_not_activated() {
+        let states = states_for_snapshot(&snapshot(false), false);
+        assert!(!states.contains(&WlrToplevelState::Activated));
+    }
 }

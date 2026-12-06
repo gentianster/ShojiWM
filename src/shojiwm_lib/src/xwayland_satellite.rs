@@ -433,15 +433,29 @@ fn reserve_x11_display(start: u32) -> Result<ReservedX11Display, Box<dyn std::er
     for display_number in start..start + 50 {
         let lock_path = PathBuf::from(format!("/tmp/.X{display_number}-lock"));
         let flags = OFlags::WRONLY | OFlags::CLOEXEC | OFlags::CREATE | OFlags::EXCL;
-        let Ok(lock_fd) = open(&lock_path, flags, 0o444.into()) else {
-            continue;
+        let (lock_fd, lock_taken_back) = match open(&lock_path, flags, 0o444.into()) {
+            Ok(fd) => (fd, false),
+            // A lock left by a server that is gone (killed, crashed) holds the display for no
+            // one: take it back, as Xorg and Xwayland do, and try again.
+            Err(_) if lock_is_stale(&lock_path) => {
+                info!(
+                    display = %format_args!(":{display_number}"),
+                    "removing a stale X11 display lock"
+                );
+                let _ = fs::remove_file(&lock_path);
+                let Ok(fd) = open(&lock_path, flags, 0o444.into()) else {
+                    continue;
+                };
+                (fd, true)
+            }
+            Err(_) => continue,
         };
         let lock_guard = UnlinkGuard(lock_path);
 
         let pid_string = format!("{:>10}\n", getpid().as_raw_nonzero());
         rustix::io::write(&lock_fd, pid_string.as_bytes())?;
 
-        match open_display_sockets(display_number) {
+        match open_display_sockets(display_number, lock_taken_back) {
             Ok((abstract_listener, unix_listener, unix_guard)) => {
                 return Ok((
                     display_number,
@@ -464,6 +478,18 @@ fn reserve_x11_display(start: u32) -> Result<ReservedX11Display, Box<dyn std::er
     }
 
     Err(io::Error::other("no free X11 display found").into())
+}
+
+/// Whether the X11 lock file at `path` names a process that no longer runs. A lock that cannot
+/// be read, or holds no number, is not called stale: it may be one being written.
+fn lock_is_stale(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        return false;
+    };
+    pid != 0 && !Path::new(&format!("/proc/{pid}")).exists()
 }
 
 fn x11_socket_is_in_use(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -506,13 +532,22 @@ fn bind_to_unix_socket(
     Ok((listener, UnlinkGuard(path)))
 }
 
+/// `lock_taken_back`: the display's lock was left by a process that is gone, which leaves its
+/// socket file behind too.
 fn open_display_sockets(
     display_number: u32,
+    lock_taken_back: bool,
 ) -> Result<(Option<UnixListener>, UnixListener, UnlinkGuard), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     let abstract_listener = Some(bind_to_abstract_socket(display_number)?);
     #[cfg(not(target_os = "linux"))]
     let abstract_listener = None;
+
+    // Only once the abstract socket is ours: the lock names the compositor, and a process it
+    // handed the sockets to (Xwayland, an external satellite) may still serve the display.
+    if lock_taken_back {
+        let _ = fs::remove_file(format!("/tmp/.X11-unix/X{display_number}"));
+    }
 
     let (unix_listener, unix_guard) = bind_to_unix_socket(display_number)?;
     Ok((abstract_listener, unix_listener, unix_guard))
@@ -592,14 +627,7 @@ fn satellite_logging_enabled() -> bool {
 fn satellite_log_path() -> PathBuf {
     std::env::var_os("SHOJI_XWAYLAND_SATELLITE_LOG_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("shoji_wm")
-                .join("logs")
-                .join(SATELLITE_LOG_FILE)
-        })
+        .unwrap_or_else(|| crate::shoji_log_dir().join(SATELLITE_LOG_FILE))
 }
 
 fn spawn_waiter_thread(path: PathBuf, mut child: Child) {
@@ -663,7 +691,7 @@ mod mode_tests {
 mod tests {
     use super::{
         X11_TMP_UNIX_DIR, bind_to_abstract_socket, bind_to_unix_socket, ensure_x11_unix_dir,
-        reserve_x11_display,
+        lock_is_stale, reserve_x11_display,
     };
     use std::{
         fs,
@@ -705,6 +733,70 @@ mod tests {
         fn drop(&mut self) {
             self.remove();
         }
+    }
+
+    #[test]
+    fn a_lock_of_a_process_that_is_gone_is_stale() {
+        let dir = std::env::temp_dir().join(format!("shojiwm-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join(".X7-lock");
+        // The test's own process runs: its lock is not stale.
+        std::fs::write(&lock, format!("{:>10}\n", std::process::id())).unwrap();
+        assert!(!lock_is_stale(&lock));
+        // No process has this number (above pid_max).
+        std::fs::write(&lock, format!("{:>10}\n", 4_194_305)).unwrap();
+        assert!(lock_is_stale(&lock));
+        // Being written: no number yet.
+        std::fs::write(&lock, "").unwrap();
+        assert!(!lock_is_stale(&lock));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leaves a lock on the first display of `paths` as a process that is gone would.
+    fn leave_stale_lock(paths: &TestDisplayPaths) {
+        // No process has this number (above pid_max).
+        fs::write(
+            format!("/tmp/.X{}-lock", paths.start()),
+            format!("{:>10}\n", 4_194_305),
+        )
+        .expect("write stale lock");
+    }
+
+    #[test]
+    fn takes_back_a_display_whose_lock_is_stale() {
+        ensure_x11_unix_dir().expect("prepare X11 socket directory");
+        let paths = TestDisplayPaths::new();
+        leave_stale_lock(&paths);
+        // The socket file the gone process left: closed, and never unlinked.
+        let (left, left_guard) = bind_to_unix_socket(paths.start()).expect("leave socket file");
+        drop(left);
+        std::mem::forget(left_guard);
+
+        let reservation = reserve_x11_display(paths.start()).expect("reserve display");
+
+        assert_eq!(reservation.0, paths.start());
+        drop(reservation);
+    }
+
+    #[test]
+    fn a_stale_lock_does_not_unlink_the_socket_of_a_server_still_running() {
+        ensure_x11_unix_dir().expect("prepare X11 socket directory");
+        let paths = TestDisplayPaths::new();
+        // The compositor that took the lock is gone; Xwayland, which it handed the sockets
+        // to, still serves the display.
+        leave_stale_lock(&paths);
+        let occupied = bind_to_abstract_socket(paths.start()).expect("occupy abstract socket");
+        let (occupied_path, occupied_guard) =
+            bind_to_unix_socket(paths.start()).expect("occupy pathname socket");
+
+        let reservation = reserve_x11_display(paths.start()).expect("reserve next display");
+
+        assert_eq!(reservation.0, paths.start() + 1);
+        assert!(PathBuf::from(format!("{X11_TMP_UNIX_DIR}/X{}", paths.start())).exists());
+        drop(reservation);
+        drop(occupied);
+        drop(occupied_path);
+        drop(occupied_guard);
     }
 
     #[test]

@@ -1,7 +1,20 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::input::keyboard::{KeysymHandle, ModifiersState};
 use xkbcommon::xkb;
+
+static REPEAT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a key binding's handler runs now because its held key repeats.
+/// False for the press and outside a handler.
+pub fn is_repeat() -> bool {
+    REPEAT.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_repeat(repeat: bool) {
+    REPEAT.store(repeat, Ordering::Release);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct RuntimeKeyBindingConfigUpdate {
@@ -18,6 +31,22 @@ pub struct RuntimeKeyBindingEntry {
     /// many milliseconds of being pressed.
     #[serde(default)]
     pub within: Option<u32>,
+    /// Also fire while the session is locked (volume, brightness keys).
+    #[serde(default)]
+    pub locked: bool,
+    /// Fire again at the keyboard's repeat delay and rate while the key is
+    /// held.
+    #[serde(default)]
+    pub repeat: bool,
+    /// Modifier-only release bindings: fire whenever the modifier goes up in
+    /// the keyboard's modifier state, also after it was held for a chord
+    /// such as Alt+Tab, not only after a bare tap.
+    #[serde(default)]
+    pub transparent: bool,
+    /// Keys and mouse buttons: the binding runs and the event still reaches
+    /// the client it was meant for (Hyprland's `n` flag).
+    #[serde(default)]
+    pub non_consuming: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Default)]
@@ -49,11 +78,53 @@ impl RuntimeKeyBindingEntry {
                 self.shortcut.clone(),
             ));
         }
+        if shortcut.mouse_button.is_some() && self.on != RuntimeKeyBindingPhase::Press {
+            return Err(RuntimeKeyBindingParseError::MouseButtonRequiresPress(
+                self.shortcut.clone(),
+            ));
+        }
+        let is_key = !shortcut.is_modifier_only()
+            && shortcut.wheel_direction.is_none()
+            && shortcut.mouse_button.is_none();
+        if self.repeat && !(is_key && self.on == RuntimeKeyBindingPhase::Press) {
+            return Err(RuntimeKeyBindingParseError::RepeatRequiresKeyPress(
+                self.shortcut.clone(),
+            ));
+        }
+        if self.transparent && !shortcut.is_modifier_only() {
+            return Err(RuntimeKeyBindingParseError::TransparentRequiresModifier(
+                self.shortcut.clone(),
+            ));
+        }
+        if self.transparent && self.within.is_some() {
+            return Err(RuntimeKeyBindingParseError::TransparentWithin(
+                self.shortcut.clone(),
+            ));
+        }
+        // A tap never takes its modifier from the client, and a wheel step
+        // has no client event to leave.
+        if self.non_consuming && (shortcut.is_modifier_only() || shortcut.wheel_direction.is_some())
+        {
+            return Err(
+                RuntimeKeyBindingParseError::NonConsumingRequiresKeyOrButton(self.shortcut.clone()),
+            );
+        }
+        // While locked the pointer belongs to the lock screen, and a tap of a
+        // bare modifier is how a locker is usually typed into.
+        if self.locked && !is_key {
+            return Err(RuntimeKeyBindingParseError::LockedRequiresKey(
+                self.shortcut.clone(),
+            ));
+        }
         Ok(CompiledRuntimeKeyBinding {
             id: self.id.clone(),
             phase: self.on,
             shortcut,
             within_ms: self.within,
+            locked: self.locked,
+            repeat: self.repeat,
+            transparent: self.transparent,
+            non_consuming: self.non_consuming,
         })
     }
 }
@@ -82,6 +153,12 @@ pub struct CompiledRuntimeKeyBinding {
     pub shortcut: RuntimeKeyShortcut,
     /// Tap bindings: the longest press, in ms, that still counts as a tap.
     pub within_ms: Option<u32>,
+    pub locked: bool,
+    pub repeat: bool,
+    /// Fires on every release of its modifier, not only a bare tap.
+    pub transparent: bool,
+    /// Runs without taking the key or the button from the client.
+    pub non_consuming: bool,
 }
 
 impl CompiledRuntimeKeyBinding {
@@ -90,8 +167,9 @@ impl CompiledRuntimeKeyBinding {
         phase: RuntimeKeyBindingPhase,
         modifiers: &ModifiersState,
         handle: &KeysymHandle<'_>,
+        keycode: Option<u32>,
     ) -> bool {
-        self.phase == phase && self.shortcut.matches(modifiers, handle)
+        self.phase == phase && self.shortcut.matches(modifiers, handle, keycode)
     }
 
     pub fn matches_wheel(
@@ -101,6 +179,12 @@ impl CompiledRuntimeKeyBinding {
     ) -> bool {
         self.phase == RuntimeKeyBindingPhase::Press
             && self.shortcut.matches_wheel(direction, modifiers)
+    }
+
+    pub fn matches_mouse_button(&self, button: u32, modifiers: &ModifiersState) -> bool {
+        self.phase == RuntimeKeyBindingPhase::Press
+            && self.shortcut.mouse_button == Some(button)
+            && self.shortcut.modifiers_match(modifiers)
     }
 }
 
@@ -112,13 +196,26 @@ pub struct RuntimeKeyShortcut {
     pub logo: bool,
     /// `None` for a modifier-only shortcut (a "tap" binding).
     pub keysym: Option<xkb::Keysym>,
+    /// `code:<xkb keycode>`: the physical key, whatever the layout puts on it.
+    pub keycode: Option<u32>,
     pub wheel_direction: Option<RuntimeWheelDirection>,
+    pub mouse_button: Option<u32>,
 }
 
 impl RuntimeKeyShortcut {
-    pub fn matches(&self, modifiers: &ModifiersState, handle: &KeysymHandle<'_>) -> bool {
+    /// `keycode` is the key a `code:N` shortcut compares N with
+    /// (`ShojiWM::bind_keycode`).
+    pub fn matches(
+        &self,
+        modifiers: &ModifiersState,
+        handle: &KeysymHandle<'_>,
+        keycode: Option<u32>,
+    ) -> bool {
         // Modifier-only shortcuts are not matched here; they are dispatched as a
         // release "tap" by the input layer (see process_input_event).
+        if let Some(code) = self.keycode {
+            return self.modifiers_match(modifiers) && keycode == Some(code);
+        }
         let Some(keysym) = self.keysym else {
             return false;
         };
@@ -126,8 +223,7 @@ impl RuntimeKeyShortcut {
             return false;
         };
 
-        self.modifiers_match(modifiers)
-            && keysym == raw_keysym
+        self.modifiers_match(modifiers) && keysym == raw_keysym
     }
 
     pub fn matches_wheel(
@@ -139,7 +235,10 @@ impl RuntimeKeyShortcut {
     }
 
     pub fn is_modifier_only(&self) -> bool {
-        self.keysym.is_none() && self.wheel_direction.is_none()
+        self.keysym.is_none()
+            && self.keycode.is_none()
+            && self.wheel_direction.is_none()
+            && self.mouse_button.is_none()
     }
 
     /// The single modifier class for a modifier-only shortcut, else `None`.
@@ -176,8 +275,20 @@ pub enum RuntimeKeyBindingParseError {
     ModifierOnlyRequiresRelease(String),
     #[error("mouse-wheel shortcut `{0}` is only valid with `on: \"press\"`")]
     WheelRequiresPress(String),
+    #[error("mouse-button shortcut `{0}` is only valid with `on: \"press\"`")]
+    MouseButtonRequiresPress(String),
     #[error("`within` on `{0}` only applies to modifier-only tap bindings")]
     WithinRequiresTap(String),
+    #[error("`repeat` on `{0}` only applies to a key with `on: \"press\"`")]
+    RepeatRequiresKeyPress(String),
+    #[error("`locked` on `{0}` only applies to a key, not a tap, wheel or mouse button")]
+    LockedRequiresKey(String),
+    #[error("`transparent` on `{0}` only applies to a bare modifier with `on: \"release\"`")]
+    TransparentRequiresModifier(String),
+    #[error("`transparent` on `{0}` fires on every release, so `within` does not apply")]
+    TransparentWithin(String),
+    #[error("`nonConsuming` on `{0}` only applies to a key or a mouse button")]
+    NonConsumingRequiresKeyOrButton(String),
     #[error("shortcut `{shortcut}` contains unknown modifier `{modifier}`")]
     UnknownModifier { shortcut: String, modifier: String },
     #[error("shortcut `{shortcut}` contains duplicate modifier `{modifier}`")]
@@ -186,6 +297,8 @@ pub enum RuntimeKeyBindingParseError {
     MultipleKeys { shortcut: String },
     #[error("shortcut `{shortcut}` contains unknown key `{key}`")]
     UnknownKey { shortcut: String, key: String },
+    #[error("shortcut `{shortcut}` has `code:{code}`, which is not an xkb keycode (8 or more)")]
+    BadKeycode { shortcut: String, code: String },
 }
 
 pub fn compile_runtime_key_bindings(
@@ -252,7 +365,9 @@ fn parse_runtime_key_shortcut(
     let mut shift = false;
     let mut logo = false;
     let mut keysym = None;
+    let mut keycode = None;
     let mut wheel_direction = None;
+    let mut mouse_button = None;
 
     for part in parts {
         if let Some(target) = modifier_slot(part, &mut ctrl, &mut alt, &mut shift, &mut logo) {
@@ -266,7 +381,11 @@ fn parse_runtime_key_shortcut(
             continue;
         }
 
-        if keysym.is_some() || wheel_direction.is_some() {
+        if keysym.is_some()
+            || keycode.is_some()
+            || wheel_direction.is_some()
+            || mouse_button.is_some()
+        {
             return Err(RuntimeKeyBindingParseError::MultipleKeys {
                 shortcut: shortcut.to_string(),
             });
@@ -274,6 +393,28 @@ fn parse_runtime_key_shortcut(
 
         if let Some(direction) = parse_wheel_direction(part) {
             wheel_direction = Some(direction);
+            continue;
+        }
+
+        if let Some(button) = parse_mouse_button(part) {
+            mouse_button = Some(button);
+            continue;
+        }
+
+        if let Some(code) = part
+            .get(..5)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("code:"))
+            .map(|_| &part[5..])
+        {
+            let parsed = code
+                .parse::<u32>()
+                .ok()
+                .filter(|code| *code >= 8)
+                .ok_or_else(|| RuntimeKeyBindingParseError::BadKeycode {
+                    shortcut: shortcut.to_string(),
+                    code: code.to_string(),
+                })?;
+            keycode = Some(parsed);
             continue;
         }
 
@@ -285,7 +426,8 @@ fn parse_runtime_key_shortcut(
         keysym = Some(parsed_keysym);
     }
 
-    if keysym.is_none() && wheel_direction.is_none() {
+    if keysym.is_none() && keycode.is_none() && wheel_direction.is_none() && mouse_button.is_none()
+    {
         // Modifier-only shortcut ("tap"): require exactly one modifier.
         let modifier_count = [ctrl, alt, shift, logo]
             .into_iter()
@@ -302,7 +444,9 @@ fn parse_runtime_key_shortcut(
             shift,
             logo,
             keysym: None,
+            keycode: None,
             wheel_direction: None,
+            mouse_button: None,
         });
     }
 
@@ -312,8 +456,21 @@ fn parse_runtime_key_shortcut(
         shift,
         logo,
         keysym,
+        keycode,
         wheel_direction,
+        mouse_button,
     })
+}
+
+fn parse_mouse_button(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "mouseleft" => Some(0x110),
+        "mouseright" => Some(0x111),
+        "mousemiddle" => Some(0x112),
+        "mouseback" => Some(0x113),
+        "mouseforward" => Some(0x114),
+        _ => None,
+    }
 }
 
 fn parse_wheel_direction(name: &str) -> Option<RuntimeWheelDirection> {
@@ -362,7 +519,161 @@ mod tests {
             shortcut: shortcut.to_string(),
             on,
             within: None,
+            locked: false,
+            repeat: false,
+            transparent: false,
+            non_consuming: false,
         }
+    }
+
+    #[test]
+    fn transparent_needs_a_bare_modifier_without_within() {
+        let transparent = |shortcut: &str| RuntimeKeyBindingEntry {
+            transparent: true,
+            ..entry(shortcut, RuntimeKeyBindingPhase::Release)
+        };
+        assert!(transparent("Alt").compile().unwrap().transparent);
+        assert!(matches!(
+            transparent("Alt+Tab").compile(),
+            Err(RuntimeKeyBindingParseError::TransparentRequiresModifier(_)),
+        ));
+        assert!(matches!(
+            RuntimeKeyBindingEntry {
+                within: Some(300),
+                ..transparent("Alt")
+            }
+            .compile(),
+            Err(RuntimeKeyBindingParseError::TransparentWithin(_)),
+        ));
+        assert!(
+            !entry("Alt", RuntimeKeyBindingPhase::Release)
+                .compile()
+                .unwrap()
+                .transparent
+        );
+    }
+
+    #[test]
+    fn non_consuming_needs_a_key_or_a_mouse_button() {
+        let non_consuming = |shortcut: &str, on| RuntimeKeyBindingEntry {
+            non_consuming: true,
+            ..entry(shortcut, on)
+        };
+        for shortcut in ["Escape", "Super+code:10", "MouseLeft"] {
+            let compiled = non_consuming(shortcut, RuntimeKeyBindingPhase::Press).compile();
+            assert!(compiled.unwrap().non_consuming, "{shortcut}");
+        }
+        assert!(
+            non_consuming("Escape", RuntimeKeyBindingPhase::Release)
+                .compile()
+                .unwrap()
+                .non_consuming
+        );
+        for (shortcut, on) in [
+            ("Alt", RuntimeKeyBindingPhase::Release),
+            ("Super+WheelScrollUp", RuntimeKeyBindingPhase::Press),
+        ] {
+            assert!(
+                matches!(
+                    non_consuming(shortcut, on).compile(),
+                    Err(RuntimeKeyBindingParseError::NonConsumingRequiresKeyOrButton(_)),
+                ),
+                "{shortcut}"
+            );
+        }
+        assert!(
+            !entry("Escape", RuntimeKeyBindingPhase::Press)
+                .compile()
+                .unwrap()
+                .non_consuming
+        );
+    }
+
+    #[test]
+    fn repeat_needs_a_key_on_press() {
+        let repeat = |shortcut: &str, on| RuntimeKeyBindingEntry {
+            repeat: true,
+            ..entry(shortcut, on)
+        };
+        let binding = repeat("XF86AudioRaiseVolume", RuntimeKeyBindingPhase::Press)
+            .compile()
+            .unwrap();
+        assert!(binding.repeat && !binding.locked);
+        for (shortcut, on) in [
+            ("XF86AudioRaiseVolume", RuntimeKeyBindingPhase::Release),
+            ("Super", RuntimeKeyBindingPhase::Release),
+            ("Super+WheelScrollUp", RuntimeKeyBindingPhase::Press),
+            ("Super+MouseBack", RuntimeKeyBindingPhase::Press),
+        ] {
+            assert!(matches!(
+                repeat(shortcut, on).compile(),
+                Err(RuntimeKeyBindingParseError::RepeatRequiresKeyPress(_)),
+            ));
+        }
+    }
+
+    #[test]
+    fn keycode_shortcuts_name_the_physical_key() {
+        let shortcut = parse_runtime_key_shortcut("Super+Shift+code:10").unwrap();
+        assert_eq!(shortcut.keycode, Some(10));
+        assert!(shortcut.keysym.is_none());
+        assert!(shortcut.logo && shortcut.shift);
+        assert!(!shortcut.is_modifier_only());
+        assert_eq!(
+            parse_runtime_key_shortcut("CODE:19").unwrap().keycode,
+            Some(19)
+        );
+        assert!(
+            entry("Super+code:10", RuntimeKeyBindingPhase::Press)
+                .compile()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn keycodes_below_eight_and_extra_keys_are_rejected() {
+        for shortcut in ["Super+code:7", "Super+code:x", "Super+code:", "code:10+a"] {
+            assert!(
+                parse_runtime_key_shortcut(shortcut).is_err(),
+                "{shortcut} should not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn locked_needs_a_key() {
+        let locked = |shortcut: &str, on| RuntimeKeyBindingEntry {
+            locked: true,
+            ..entry(shortcut, on)
+        };
+        for on in [
+            RuntimeKeyBindingPhase::Press,
+            RuntimeKeyBindingPhase::Release,
+        ] {
+            assert!(locked("XF86MonBrightnessUp", on).compile().unwrap().locked);
+        }
+        for (shortcut, on) in [
+            ("Super", RuntimeKeyBindingPhase::Release),
+            ("Super+WheelScrollUp", RuntimeKeyBindingPhase::Press),
+            ("Super+MouseForward", RuntimeKeyBindingPhase::Press),
+        ] {
+            assert!(matches!(
+                locked(shortcut, on).compile(),
+                Err(RuntimeKeyBindingParseError::LockedRequiresKey(_)),
+            ));
+        }
+    }
+
+    #[test]
+    fn options_default_off_on_the_wire() {
+        let entry: RuntimeKeyBindingEntry =
+            serde_json::from_str(r#"{"id":"a","shortcut":"Super+T","on":"press"}"#).unwrap();
+        assert!(!entry.locked && !entry.repeat);
+        let entry: RuntimeKeyBindingEntry = serde_json::from_str(
+            r#"{"id":"a","shortcut":"XF86AudioMute","locked":true,"repeat":true}"#,
+        )
+        .unwrap();
+        assert!(entry.locked && entry.repeat);
     }
 
     #[test]
@@ -402,6 +713,45 @@ mod tests {
             entry("Super+WheelScrollUp", RuntimeKeyBindingPhase::Release).compile(),
             Err(RuntimeKeyBindingParseError::WheelRequiresPress(_)),
         ));
+    }
+
+    #[test]
+    fn side_buttons_require_press_and_exact_modifiers() {
+        let modifiers = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        for (name, code) in [("MouseBack", 275), ("mouseforward", 276)] {
+            let shortcut = format!("Super+{name}");
+            let binding = entry(&shortcut, RuntimeKeyBindingPhase::Press)
+                .compile()
+                .unwrap();
+            assert!(!binding.shortcut.is_modifier_only());
+            assert!(binding.matches_mouse_button(code, &modifiers));
+            assert!(!binding.matches_mouse_button(272, &modifiers));
+            assert!(!binding.matches_mouse_button(code, &ModifiersState::default()));
+            assert!(!binding.matches_mouse_button(
+                code,
+                &ModifiersState {
+                    shift: true,
+                    ..modifiers
+                },
+            ));
+            assert!(matches!(
+                entry(&shortcut, RuntimeKeyBindingPhase::Release).compile(),
+                Err(RuntimeKeyBindingParseError::MouseButtonRequiresPress(_)),
+            ));
+        }
+        for shortcut in [
+            "MouseBack+MouseForward",
+            "A+MouseBack",
+            "MouseForward+WheelScrollUp",
+        ] {
+            assert!(matches!(
+                parse_runtime_key_shortcut(shortcut),
+                Err(RuntimeKeyBindingParseError::MultipleKeys { .. })
+            ));
+        }
     }
 
     #[test]

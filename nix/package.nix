@@ -23,6 +23,7 @@
   pipewire,
   libdrm,
   lcms2,
+  libdisplay-info,
   dbus,
   xorg ? { },
   libxcb ? xorg.libxcb,
@@ -117,8 +118,8 @@ rustPlatform.buildRustPackage {
     lockFile = ../Cargo.lock;
 
     outputHashes = {
-      "smithay-0.7.0" = "sha256-l2IXXk5kaiUzXPc8JFCW7POxvHRDfiFNE1nq5OaT6QQ=";
-      "smithay-drm-extras-0.1.0" = "sha256-l2IXXk5kaiUzXPc8JFCW7POxvHRDfiFNE1nq5OaT6QQ=";
+      "smithay-0.7.0" = "sha256-g+xL2QaNsvfTbGY0YAAkqpGe+CCBS8z509KY7dnYoXM=";
+      "smithay-drm-extras-0.1.0" = "sha256-g+xL2QaNsvfTbGY0YAAkqpGe+CCBS8z509KY7dnYoXM=";
       "rustyscript-0.12.3" = "sha256-04yZws8aY6NpyQc0F6fg7CAwYYXer7r+eFABwafP+kU=";
       # The embedded xwayland-satellite and its workspace crates (one checkout).
       "xwayland-satellite-0.8.2" = "sha256-844gZMJs14lbedTdXlaZR2E0uk5AoJHPA6Pzp3GSg6U=";
@@ -152,6 +153,7 @@ rustPlatform.buildRustPackage {
     pipewire
     libdrm
     lcms2
+    libdisplay-info
   ];
 
   cargoBuildFlags = [
@@ -213,7 +215,7 @@ EOF
     install -Dm644 /dev/stdin "$out/share/xdg-desktop-portal/portals/shojiwm.portal" <<EOF
 [portal]
 DBusName=org.freedesktop.impl.portal.desktop.shojiwm
-Interfaces=org.freedesktop.impl.portal.ScreenCast
+Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.Screenshot;
 UseIn=ShojiWM
 EOF
 

@@ -16,7 +16,8 @@
 //! inside callbacks.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
 };
@@ -25,7 +26,10 @@ use shojiwm_lib::{
     activation_environment::RuntimeEnvOperation,
     config::RuntimeOutputConfig,
     cursor::RuntimeCursorConfigUpdate,
-    keyboard_layout::KeyboardLayoutSnapshot,
+    headless_output::RuntimeHeadlessOutputRequest,
+    keyboard_focus::KeyboardFocusSnapshot,
+    keyboard_layout::{KeyboardLayoutSnapshot, KeyboardLocksSnapshot},
+    lid_switch::LidSwitchSnapshot,
     output_power::RuntimeOutputPowerRequest,
     runtime_api::HostMessage,
     runtime_input::{RuntimeInputConfig, RuntimeInputDeviceSnapshot},
@@ -36,34 +40,33 @@ use shojiwm_lib::{
     },
     runtime_workspace::{
         RuntimeWorkspaceActivateRequestSnapshot, RuntimeWorkspaceConfigUpdate,
-        RuntimeWorkspaceMoveWindowEvent,
+        RuntimeWorkspaceCreateEvent, RuntimeWorkspaceMoveWindowEvent,
     },
     ssd::{
-        GestureSwipeEventSnapshot,
-        window_model::{LayerEdgeSnapshot, LayerExclusiveZoneSnapshot},
-        PointerMoveEventSnapshot, PopupParentKindSnapshot, SurfacePolicy, WaylandLayerSnapshot,
-        WaylandOutputSnapshot, WaylandPopupSnapshot, WaylandWindowSnapshot,
-        WindowActivateRequestEventSnapshot, WindowDecorationModeSnapshot,
-        WindowDecorationPolicyContextSnapshot, WindowFullscreenRequestEventSnapshot,
-        WindowMaximizeRequestEventSnapshot, WindowMinimizeRequestEventSnapshot,
-        WindowMoveEventSnapshot, WindowResizeEventSnapshot,
+        GestureSwipeEventSnapshot, PointerMoveEventSnapshot, PopupParentKindSnapshot,
+        SurfacePolicy, WaylandLayerSnapshot, WaylandOutputSnapshot, WaylandPopupSnapshot,
+        WaylandWindowSnapshot, WindowActivateRequestEventSnapshot, WindowDecorationClientSnapshot,
+        WindowDecorationModeSnapshot, WindowDecorationPolicyContextSnapshot,
+        WindowFullscreenRequestEventSnapshot, WindowMaximizeRequestEventSnapshot,
+        WindowMinimizeRequestEventSnapshot, WindowMoveEventSnapshot, WindowResizeEventSnapshot,
+        window_model::{LayerEdgeSnapshot, LayerExclusiveZoneSnapshot, LayerKindSnapshot},
     },
 };
 
-pub use shojiwm_lib::frame_pacing::FramePacing;
 pub use shojiwm_lib::cursor::{
-    CursorPositionSnapshot, RuntimeCursorPositionTarget as CursorPosition,
+    CursorPositionSnapshot, CursorTransform, RuntimeCursorPositionTarget as CursorPosition,
 };
+pub use shojiwm_lib::frame_pacing::FramePacing;
+use shojiwm_lib::runtime_pointer_region::PointerRegionSpec;
 pub use shojiwm_lib::runtime_pointer_region::{
     PointerRegionAnchor, PointerRegionEventSnapshot, PointerRegionOffset, PointerRegionPhase,
     PointerRegionSize,
 };
-use shojiwm_lib::runtime_pointer_region::PointerRegionSpec;
 
 use crate::{
     effect::{Effect, SurfaceEffects},
     input_grab::{InputGrab, InputGrabOptions},
-    output_composition::OutputStack,
+    output_composition::{CompositionColor, OutputStack},
     overlay::{Overlay, OverlayHandle},
     reactive::{ReadSignal, untrack},
     runtime::{self, Listeners, with_registry},
@@ -88,6 +91,9 @@ pub struct Compositor {
     pub event: EventController,
     pub debug: DebugController,
     pub dnd: crate::dnd::DndController,
+    pub session: SessionController,
+    pub power: crate::power::PowerController,
+    pub gpu: crate::gpu::GpuController,
 }
 
 /// The one compositor. Use it like the TypeScript global.
@@ -107,6 +113,9 @@ pub const COMPOSITOR: Compositor = Compositor {
     event: EventController,
     debug: DebugController,
     dnd: crate::dnd::DndController,
+    session: SessionController,
+    power: crate::power::PowerController,
+    gpu: crate::gpu::GpuController,
 };
 
 /// Passed to [`Compositor::on_enable`] listeners.
@@ -131,6 +140,25 @@ impl Compositor {
 
     pub fn on_disable(&self, listener: impl Fn(&DisableEvent) + 'static) {
         with_registry(|registry| registry.listeners.disable.push(Rc::new(listener)));
+    }
+
+    /// Runs when the user asks for a reload (`--reload`, `Super+Shift+R`).
+    ///
+    /// A compiled config cannot be swapped for a fresh one, so this is where
+    /// it reads again whatever it keeps as data, a settings file say, and
+    /// registers what changed (binds, input, outputs). An `Err` is shown as
+    /// the reload's error and stops the reload there: the listeners after it
+    /// do not run, but what the ones before it (and the failing one itself)
+    /// changed stays in force, so a listener should check everything before
+    /// it changes anything. Without a listener a reload stays unsupported.
+    ///
+    /// The compositor ends the config's input grab, closes its overlays,
+    /// forgets its drag views and gives the cursor back to the windows
+    /// ([`override_kind`](CursorController::override_kind)) on
+    /// a reload, as it does for a config it swaps; what it took over with
+    /// [`take_over`](crate::power::PowerController::take_over) stays taken.
+    pub fn on_reload(&self, listener: impl Fn() -> Result<(), String> + 'static) {
+        with_registry(|registry| registry.listeners.reload.push(Rc::new(listener)));
     }
 
     /// A [`Sender`] usable from any thread; every value is handed to
@@ -302,8 +330,39 @@ impl CursorController {
     /// });
     /// ```
     pub fn override_kind(&self, kind: Option<&str>) -> Result<(), String> {
-        let kind = kind.map(shojiwm_lib::cursor::CursorOverride::parse).transpose()?;
+        let kind = kind
+            .map(shojiwm_lib::cursor::CursorOverride::parse)
+            .transpose()?;
         runtime::send(HostMessage::CursorOverride(kind));
+        Ok(())
+    }
+
+    /// Draw the cursor image scaled along its own axes, then rotated, both
+    /// around its hotspot, until called again; `None` (or the identity) draws
+    /// it as is. `rotate` is in degrees, clockwise; a negative scale mirrors
+    /// the image. `scale_axis` turns the two scale axes by that many degrees
+    /// without turning the image, for a stretch along a direction of travel.
+    /// Scales must be non-zero and within ±8. While a transform is
+    /// set the cursor is drawn into the frame instead of on the cursor plane.
+    /// Not shown in a nested (windowed) session, where the host draws the
+    /// cursor.
+    ///
+    /// ```no_run
+    /// use shojiwm_rs::prelude::*;
+    ///
+    /// let _ = COMPOSITOR.cursor.set_transform(Some(CursorTransform {
+    ///     rotate: -12.0,
+    ///     scale_x: 1.3,
+    ///     scale_y: 0.85,
+    ///     scale_axis: 0.0,
+    /// }));
+    /// ```
+    pub fn set_transform(&self, transform: Option<CursorTransform>) -> Result<(), String> {
+        let transform = match transform {
+            Some(transform) => transform.validated()?,
+            None => None,
+        };
+        runtime::send(HostMessage::CursorTransform(transform));
         Ok(())
     }
 
@@ -414,7 +473,62 @@ impl ProcessController {
 /// `COMPOSITOR.key`.
 pub struct KeyController;
 
+/// How a key binding fires ([`KeyController::bind_with`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyBindOptions {
+    pub on: RuntimeKeyBindingPhase,
+    /// Also fire while the session is locked. Keys only.
+    pub locked: bool,
+    /// Fire again at the keyboard's repeat delay and rate while held. Keys
+    /// on press only.
+    pub repeat: bool,
+    /// A bare modifier on release: fire whenever it goes up, also after a
+    /// chord such as Alt+Tab or an Alt+drag, not only after a tap.
+    pub transparent: bool,
+    /// A key or a mouse button: the handler runs and the event still reaches
+    /// the client.
+    pub non_consuming: bool,
+}
+
+impl KeyBindOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_release(mut self) -> Self {
+        self.on = RuntimeKeyBindingPhase::Release;
+        self
+    }
+
+    pub fn locked(mut self) -> Self {
+        self.locked = true;
+        self
+    }
+
+    pub fn repeat(mut self) -> Self {
+        self.repeat = true;
+        self
+    }
+
+    pub fn transparent(mut self) -> Self {
+        self.transparent = true;
+        self
+    }
+
+    pub fn non_consuming(mut self) -> Self {
+        self.non_consuming = true;
+        self
+    }
+}
+
 impl KeyController {
+    /// Whether the binding handler running now runs again because its key is
+    /// held ([`KeyBindOptions::repeat`]). False for the press and outside a
+    /// handler.
+    pub fn is_repeat(&self) -> bool {
+        shojiwm_lib::runtime_key_binding::is_repeat()
+    }
+
     /// Bind `shortcut` (e.g. `"Super+Shift+Left"`, `"XF86AudioPlay"`) to
     /// `handler`, firing on press.
     pub fn bind(&self, id: &str, shortcut: &str, handler: impl Fn() + 'static) {
@@ -440,6 +554,44 @@ impl KeyController {
                 shortcut: shortcut.to_owned(),
                 on: phase,
                 within: None,
+                locked: false,
+                repeat: false,
+                transparent: false,
+                non_consuming: false,
+            },
+            handler,
+        );
+    }
+
+    /// Bind with [`KeyBindOptions`]: the phase, and whether the binding also
+    /// fires while the session is locked and repeats while held.
+    ///
+    /// ```no_run
+    /// # use shojiwm_rs::prelude::*;
+    /// COMPOSITOR.key.bind_with(
+    ///     "volume-up",
+    ///     "XF86AudioRaiseVolume",
+    ///     KeyBindOptions::new().locked().repeat(),
+    ///     || COMPOSITOR.process.spawn(Command::exec(["wpctl", "set-volume", "@DEFAULT_SINK@", "5%+"])),
+    /// );
+    /// ```
+    pub fn bind_with(
+        &self,
+        id: &str,
+        shortcut: &str,
+        options: KeyBindOptions,
+        handler: impl Fn() + 'static,
+    ) {
+        self.bind_entry(
+            RuntimeKeyBindingEntry {
+                id: id.to_owned(),
+                shortcut: shortcut.to_owned(),
+                on: options.on,
+                within: None,
+                locked: options.locked,
+                repeat: options.repeat,
+                transparent: options.transparent,
+                non_consuming: options.non_consuming,
             },
             handler,
         );
@@ -448,19 +600,17 @@ impl KeyController {
     /// A modifier tap (e.g. `"Super"`) that fires only when released within
     /// `within_ms` of being pressed, so holding the modifier for a while (a
     /// drag, a combination never completed) does not trigger it.
-    pub fn bind_tap(
-        &self,
-        id: &str,
-        modifier: &str,
-        within_ms: u32,
-        handler: impl Fn() + 'static,
-    ) {
+    pub fn bind_tap(&self, id: &str, modifier: &str, within_ms: u32, handler: impl Fn() + 'static) {
         self.bind_entry(
             RuntimeKeyBindingEntry {
                 id: id.to_owned(),
                 shortcut: modifier.to_owned(),
                 on: RuntimeKeyBindingPhase::Release,
                 within: Some(within_ms),
+                locked: false,
+                repeat: false,
+                transparent: false,
+                non_consuming: false,
             },
             handler,
         );
@@ -530,7 +680,9 @@ impl PointerController {
     pub fn define_region(&self, id: &str, region: PointerRegion) {
         let spec = region.into_spec(id);
         with_registry(|registry| {
-            registry.pointer_regions.retain(|existing| existing.id != id);
+            registry
+                .pointer_regions
+                .retain(|existing| existing.id != id);
             registry.pointer_regions.push(spec);
             registry.pending.pointer = true;
         });
@@ -538,7 +690,9 @@ impl PointerController {
 
     pub fn remove_region(&self, id: &str) {
         with_registry(|registry| {
-            registry.pointer_regions.retain(|existing| existing.id != id);
+            registry
+                .pointer_regions
+                .retain(|existing| existing.id != id);
             registry.region_handlers.remove(id);
             registry.pending.pointer = true;
         });
@@ -743,10 +897,16 @@ impl InputController {
     /// settings. Re-run whenever devices change.
     pub fn configure(
         &self,
-        factory: impl Fn(&mut RuntimeInputConfig, &BTreeMap<String, RuntimeInputDeviceSnapshot>) + 'static,
+        factory: impl Fn(&mut RuntimeInputConfig, &BTreeMap<String, RuntimeInputDeviceSnapshot>)
+        + 'static,
     ) {
         with_registry(|registry| registry.input_configure = Some(Rc::new(factory)));
         reconfigure_input(true);
+    }
+
+    /// Re-run the configure factory (its settings changed).
+    pub fn reconfigure(&self) {
+        reconfigure_input(false);
     }
 
     /// Connected input devices, by key.
@@ -756,6 +916,23 @@ impl InputController {
 
     pub fn keyboard_layout(&self) -> ReadSignal<Option<KeyboardLayoutSnapshot>> {
         runtime::global().keyboard_layout.read_only()
+    }
+
+    /// Caps Lock and Num Lock (`None` until the compositor reports them).
+    pub fn keyboard_locks(&self) -> ReadSignal<Option<KeyboardLocksSnapshot>> {
+        runtime::global().keyboard_locks.read_only()
+    }
+
+    /// The laptop lid (`None` until a lid switch reports).
+    pub fn lid_switch(&self) -> ReadSignal<Option<LidSwitchSnapshot>> {
+        runtime::global().lid_switch.read_only()
+    }
+
+    /// The window that has the keyboard (`None` until the compositor
+    /// reports it). A window stays `is_focused` while a panel borrows the
+    /// keyboard; this says who the keys go to.
+    pub fn keyboard_focus(&self) -> ReadSignal<Option<KeyboardFocusSnapshot>> {
+        runtime::global().keyboard_focus.read_only()
     }
 
     /// Take all keyboard, pointer button, scroll and swipe input until
@@ -800,8 +977,8 @@ pub struct OutputChangeEvent {
 
 /// One output's entry in a display configuration.
 pub use shojiwm_lib::config::{
-    RuntimeDisplayModePreference as OutputResolution, RuntimeOutputMode as OutputMode,
-    RuntimeHdrConfig as OutputHdr, RuntimeHdrOptions as OutputHdrOptions,
+    RuntimeDisplayModePreference as OutputResolution, RuntimeHdrConfig as OutputHdr,
+    RuntimeHdrOptions as OutputHdrOptions, RuntimeOutputMode as OutputMode,
     RuntimeOutputPositionPreference as OutputPosition, RuntimeOutputTransform as OutputTransform,
     RuntimeSdrGamut as SdrGamut, RuntimeSdrLuminance as SdrLuminance,
 };
@@ -822,6 +999,8 @@ impl OutputConfig {
             subpixel: None,
             hdr: None,
             icc: None,
+            vrr: None,
+            direct_scanout: None,
         }
     }
 
@@ -837,6 +1016,8 @@ impl OutputConfig {
             subpixel: None,
             hdr: None,
             icc: None,
+            vrr: None,
+            direct_scanout: None,
         }
     }
 }
@@ -865,7 +1046,11 @@ impl OutputController {
     }
 
     pub fn get(&self, name: &str) -> Option<WaylandOutputSnapshot> {
-        untrack(|| runtime::global().outputs.with(|outputs| outputs.get(name).cloned()))
+        untrack(|| {
+            runtime::global()
+                .outputs
+                .with(|outputs| outputs.get(name).cloned())
+        })
     }
 
     /// Names of enabled outputs.
@@ -896,6 +1081,84 @@ impl OutputController {
             wake_on_input: options.wake_on_input,
         }));
     }
+
+    /// `create({ name?, width, height, scale? })`: add an output with no
+    /// connector and return its name. It is an ordinary output from then on:
+    /// clients see it, the display configuration places it (right of the
+    /// connected outputs unless told otherwise), the pointer crosses onto it
+    /// and screen capture records it. Without a name it is `HEADLESS-<n>`,
+    /// the lowest `n` free. Only the TTY backend has headless outputs.
+    pub fn create(&self, options: HeadlessOutputOptions) -> String {
+        let name = options.name.unwrap_or_else(|| {
+            let outputs = untrack(|| runtime::global().outputs.get());
+            CREATED_HEADLESS.with_borrow(|created| {
+                (1..)
+                    .map(|n| format!("HEADLESS-{n}"))
+                    .find(|name| !outputs.contains_key(name) && !created.contains(name))
+                    .unwrap()
+            })
+        });
+        CREATED_HEADLESS.with_borrow_mut(|created| created.insert(name.clone()));
+        runtime::send(HostMessage::HeadlessOutput(
+            RuntimeHeadlessOutputRequest::Create {
+                name: name.clone(),
+                width: options.width,
+                height: options.height,
+                scale: options.scale,
+            },
+        ));
+        name
+    }
+
+    /// `resize(name, width, height)`: give an output [`create`](Self::create)
+    /// made another size in pixels. It keeps its wl_output, so clients and
+    /// the layer surfaces and windows on it stay.
+    pub fn resize(&self, name: &str, width: i32, height: i32) {
+        runtime::send(HostMessage::HeadlessOutput(
+            RuntimeHeadlessOutputRequest::Resize {
+                name: name.to_string(),
+                width,
+                height,
+            },
+        ));
+    }
+
+    /// `remove(name)`: remove an output [`create`](Self::create) made.
+    pub fn remove(&self, name: &str) {
+        CREATED_HEADLESS.with_borrow_mut(|created| created.remove(name));
+        runtime::send(HostMessage::HeadlessOutput(
+            RuntimeHeadlessOutputRequest::Remove {
+                name: name.to_string(),
+            },
+        ));
+    }
+
+    /// `setClearColor(color)`: the colour every output shows where nothing is
+    /// drawn. Set while the config loads, it is in force from the first frame,
+    /// before the config has drawn anything and while a session that starts
+    /// locked waits for its lock surface. It stays across a reload.
+    pub fn set_clear_color(&self, color: impl Into<CompositionColor>) {
+        let color = color.into().premultiplied();
+        with_registry(|registry| registry.clear_color = Some(color));
+        runtime::send(HostMessage::ClearColor(color));
+    }
+}
+
+thread_local! {
+    /// Names this config gave headless outputs, which the output snapshots
+    /// may not show yet.
+    static CREATED_HEADLESS: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Options of [`OutputController::create`].
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessOutputOptions {
+    pub name: Option<String>,
+    /// Size in pixels.
+    pub width: i32,
+    pub height: i32,
+    /// The scale it starts with; the display configuration can change it.
+    pub scale: Option<f64>,
 }
 
 pub use shojiwm_lib::output_power::OutputPowerMode as OutputPower;
@@ -912,7 +1175,11 @@ pub struct OutputPowerOptions {
 
 pub(crate) fn output_logical_rect(output: &WaylandOutputSnapshot) -> Option<Rect> {
     let resolution = output.resolution?;
-    let scale = if output.scale > 0.0 { output.scale } else { 1.0 };
+    let scale = if output.scale > 0.0 {
+        output.scale
+    } else {
+        1.0
+    };
     let (width, height) = match output.transform {
         shojiwm_lib::ssd::OutputTransformSnapshot::Rotate90
         | shojiwm_lib::ssd::OutputTransformSnapshot::Rotate270
@@ -965,8 +1232,9 @@ impl WorkspaceController {
         let Some(factory) = with_registry(|registry| registry.workspace_configure.clone()) else {
             return;
         };
-        let model = untrack(|| factory());
+        let mut model = untrack(|| factory());
         with_registry(|registry| {
+            model.can_create = !registry.listeners.workspace_create.is_empty();
             if registry.desired_workspaces.as_ref() != Some(&model) {
                 registry.desired_workspaces = Some(model.clone());
                 registry.pending.workspace = Some(model);
@@ -975,14 +1243,35 @@ impl WorkspaceController {
     }
 
     /// A bar asked to activate a workspace.
-    pub fn on_activate(&self, listener: impl Fn(&RuntimeWorkspaceActivateRequestSnapshot) + 'static) {
-        with_registry(|registry| registry.listeners.workspace_activate.push(Rc::new(listener)));
+    pub fn on_activate(
+        &self,
+        listener: impl Fn(&RuntimeWorkspaceActivateRequestSnapshot) + 'static,
+    ) {
+        with_registry(|registry| {
+            registry
+                .listeners
+                .workspace_activate
+                .push(Rc::new(listener))
+        });
     }
 
     /// A client (KDE's Pager or taskbar) asked to move a window to a
     /// workspace. The workspace ids are the `virtual_desktops` ids.
     pub fn on_move_window(&self, listener: impl Fn(&RuntimeWorkspaceMoveWindowEvent) + 'static) {
-        with_registry(|registry| registry.listeners.workspace_move_window.push(Rc::new(listener)));
+        with_registry(|registry| {
+            registry
+                .listeners
+                .workspace_move_window
+                .push(Rc::new(listener))
+        });
+    }
+
+    /// A bar asked to create a workspace (ext-workspace `create_workspace`).
+    /// Bars are offered the request once a listener is registered; publish
+    /// the new workspace from [`Self::configure`] so the bar sees it.
+    pub fn on_create(&self, listener: impl Fn(&RuntimeWorkspaceCreateEvent) + 'static) {
+        with_registry(|registry| registry.listeners.workspace_create.push(Rc::new(listener)));
+        self.reconfigure();
     }
 }
 
@@ -996,12 +1285,42 @@ impl LayerController {
     }
 
     pub fn list(&self) -> Vec<WaylandLayerSnapshot> {
-        untrack(|| runtime::global().layers.with(|layers| layers.values().cloned().collect()))
+        untrack(|| {
+            runtime::global()
+                .layers
+                .with(|layers| layers.values().cloned().collect())
+        })
+    }
+
+    /// All layers from the bottom of the stack to its top: background,
+    /// bottom, top, overlay, and within one of those in the order the core
+    /// stacks them (tracked, so a view drawn from it follows a restack that
+    /// leaves every layer's snapshot as it was).
+    pub fn stacked(&self) -> Vec<WaylandLayerSnapshot> {
+        let rank = |layer: &WaylandLayerSnapshot| match layer.layer {
+            LayerKindSnapshot::Background => 0,
+            LayerKindSnapshot::Bottom => 1,
+            LayerKindSnapshot::Top => 2,
+            LayerKindSnapshot::Overlay => 3,
+        };
+        let global = runtime::global();
+        let mut stacked: Vec<WaylandLayerSnapshot> = global.layers.with(|layers| {
+            global.layer_order.with(|order| {
+                order
+                    .iter()
+                    .filter_map(|id| layers.get(id).cloned())
+                    .collect()
+            })
+        });
+        stacked.sort_by_key(rank);
+        stacked
     }
 
     /// The part of `output` not reserved by exclusive zones (tracked).
     pub fn usable_area(&self, output: &str) -> Option<Rect> {
-        let snapshot = runtime::global().outputs.with(|outputs| outputs.get(output).cloned())?;
+        let snapshot = runtime::global()
+            .outputs
+            .with(|outputs| outputs.get(output).cloned())?;
         let area = output_logical_rect(&snapshot)?;
         let (mut top, mut right, mut bottom, mut left) = (0.0, 0.0, 0.0, 0.0);
         runtime::global().layers.with(|layers| {
@@ -1065,15 +1384,35 @@ impl WindowController {
     /// `window.decoration.configure`: server- or client-side decorations.
     pub fn decoration(
         &self,
-        f: impl Fn(&WaylandWindowSnapshot, &WindowDecorationPolicyContextSnapshot) -> WindowDecorationModeSnapshot
-            + 'static,
+        f: impl Fn(
+            &WaylandWindowSnapshot,
+            &WindowDecorationPolicyContextSnapshot,
+        ) -> WindowDecorationModeSnapshot
+        + 'static,
     ) {
         with_registry(|registry| registry.decoration_policy = Some(Rc::new(f)));
     }
 
+    /// `window.decoration.kdeDefaultMode`: the default mode the legacy KDE
+    /// decoration protocol announces to each client, chosen from its process
+    /// (it has no window yet). GTK 3 applications decide on their own title
+    /// bar from this alone, once at startup; return `Server` to have them
+    /// leave it to the compositor. Without this the default is `Client`.
+    /// Applications that draw their own title bar anyway (Firefox) still ask
+    /// for CSD, which [`Self::decoration`] should keep honoring.
+    pub fn kde_default_decoration(
+        &self,
+        f: impl Fn(&WindowDecorationClientSnapshot) -> WindowDecorationModeSnapshot + 'static,
+    ) {
+        with_registry(|registry| registry.kde_default_decoration = Some(Rc::new(f)));
+    }
+
     /// Known windows, oldest first.
     pub fn list(&self) -> Vec<Window> {
-        runtime::all_windows().iter().map(|entry| entry.handle).collect()
+        runtime::all_windows()
+            .iter()
+            .map(|entry| entry.handle)
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Option<Window> {
@@ -1168,6 +1507,30 @@ impl RenderingController {
     }
 }
 
+/// Exact window/layer runtime ids drawn behind a transparent lock surface.
+pub use shojiwm_lib::backend::lock_scene::BackgroundSelection as LockBackground;
+
+/// `COMPOSITOR.session`. Starting locked is [`crate::ConfigBuilder::start_locked`].
+pub struct SessionController;
+
+impl SessionController {
+    /// `session.configureLockBackground({ windowIds, layerIds })`: draw these
+    /// roots ([`Window::id`], [`WaylandLayerSnapshot::id`]) behind a
+    /// transparent lock surface; an empty selection (the default) clears it.
+    /// Only their client surface trees are drawn, and input still reaches only
+    /// the locker. Ends with the config. Returns whether the session is
+    /// locked; never locks or unlocks it.
+    pub fn configure_lock_background(&self, background: LockBackground) -> Result<bool, String> {
+        crate::overlay::configure_lock_background(background)
+    }
+
+    /// Whether the session is locked now. A key binding registered `locked`
+    /// reads it to tell which of the two states fired it.
+    pub fn is_locked(&self) -> bool {
+        shojiwm_lib::backend::lock_scene::is_locked()
+    }
+}
+
 /// `COMPOSITOR.debug`.
 pub struct DebugController;
 
@@ -1225,6 +1588,14 @@ listeners! {
     on_output_change => output_change: &OutputChangeEvent;
     on_input_device_change => input_change: &InputChangeEvent;
     on_keyboard_layout_change => keyboard_layout: &KeyboardLayoutSnapshot;
+    /// Caps Lock or Num Lock was switched on or off.
+    on_keyboard_locks_change => keyboard_locks: &KeyboardLocksSnapshot;
+    /// The laptop lid was closed or opened.
+    on_lid_switch => lid_switch: &LidSwitchSnapshot;
+    /// The keyboard moved to another window, or to none of them (to a
+    /// layer surface, the lock screen or nothing), or the window it is meant
+    /// for is another.
+    on_keyboard_focus_change => keyboard_focus: &KeyboardFocusSnapshot;
     on_create_layer => create_layer: &WaylandLayerSnapshot;
     on_update_layer => update_layer: &WaylandLayerSnapshot;
     on_destroy_layer => destroy_layer: &WaylandLayerSnapshot;
@@ -1234,7 +1605,9 @@ listeners! {
 }
 
 impl EventController {
-    /// Every pointer motion, answered before the compositor moves on.
+    /// Pointer motion, answered before the compositor moves on. Fires at most about once
+    /// per display refresh: faster motion arrives as one event with the latest position
+    /// and the combined delta.
     pub fn on_pointer_move(&self, listener: impl Fn(&PointerMoveEventSnapshot) + 'static) {
         add_filtered(|listeners| listeners.pointer_move.push(Rc::new(listener)));
     }
@@ -1250,6 +1623,15 @@ impl EventController {
 
     pub fn on_gesture_swipe_async(&self, listener: impl Fn(&GestureSwipeEventSnapshot) + 'static) {
         add_filtered(|listeners| listeners.gesture_swipe_async.push(Rc::new(listener)));
+    }
+
+    /// Touchpad pinches (begin, update, end or cancel), after the fact.
+    /// Nothing else receives pinches.
+    pub fn on_gesture_pinch_async(
+        &self,
+        listener: impl Fn(&shojiwm_lib::ssd::GesturePinchEventSnapshot) + 'static,
+    ) {
+        add_filtered(|listeners| listeners.gesture_pinch_async.push(Rc::new(listener)));
     }
 }
 

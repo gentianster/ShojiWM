@@ -1,18 +1,19 @@
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
-            GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
-            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, Event, GestureBeginEvent,
+            GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend,
+            InputEvent, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
+            PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent,
         },
         session::Session,
     },
-    desktop::{Window, WindowSurfaceType},
+    desktop::{PopupManager, Window, WindowSurfaceType, find_popup_root_surface},
     input::{
         keyboard::{FilterResult, keysyms},
         pointer::{
-            AxisFrame, ButtonEvent, CursorIcon, GrabStartData as PointerGrabStartData, MotionEvent,
-            RelativeMotionEvent,
+            AxisFrame, ButtonEvent, ClickGrab, CursorIcon, GrabStartData as PointerGrabStartData,
+            MotionEvent, RelativeMotionEvent,
         },
     },
     reexports::{
@@ -26,23 +27,29 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::visual::{inverse_transform_point, transformed_root_rect},
+    backend::visual::{inverse_transform_point, transformed_rect, transformed_root_rect},
     grabs::{
         move_grab::MoveSurfaceGrab,
         resize_grab::{ResizeEdge, ResizeSurfaceGrab},
-    },
-    ssd::{
-        DecorationHitTestResult, GestureSwipeEventSnapshot,
-        GestureSwipePhaseSnapshot, LogicalPoint, PointerModifierStateSnapshot,
-        PointerMoveEventSnapshot, PointerMovePointSnapshot, ResizeEdges, RuntimeWindowAction,
-        WindowAction, WindowMoveSourceSnapshot, WindowResizeSourceSnapshot,
     },
     runtime_input_grab::{
         InputGrabEventSnapshot, InputGrabStateSnapshot, RuntimeInputGrabState,
         RuntimeInputGrabUpdate,
     },
+    ssd::{
+        DecorationHitTestResult, GestureSwipeEventSnapshot, GestureSwipePhaseSnapshot,
+        LogicalPoint, PointerModifierStateSnapshot, PointerMoveEventSnapshot,
+        PointerMovePointSnapshot, ResizeEdges, RuntimeWindowAction, WindowAction,
+        WindowMoveSourceSnapshot, WindowResizeSourceSnapshot,
+    },
     state::{ShojiWM, TrackedDecorationInteractionTarget},
 };
+
+/// A `repeat` key binding whose key is held down.
+pub struct KeyBindingRepeat {
+    keycode: Keycode,
+    timer: smithay::reexports::calloop::RegistrationToken,
+}
 
 enum KeyboardAction {
     Forward,
@@ -53,6 +60,31 @@ enum KeyboardAction {
     ChangeVt(i32),
     /// Escape closes the most recent `Auto` SSD popup.
     DismissPopup,
+}
+
+/// The VT `Ctrl+Alt+F<n>` switches to, if this key is one of them.
+fn vt_switch_target(
+    modifiers: &smithay::input::keyboard::ModifiersState,
+    handle: &smithay::input::keyboard::KeysymHandle<'_>,
+) -> Option<i32> {
+    if !modifiers.ctrl || !modifiers.alt || modifiers.shift || modifiers.logo {
+        return None;
+    }
+    match handle.raw_latin_sym_or_raw_current_sym()?.raw() {
+        keysyms::KEY_F1 => Some(1),
+        keysyms::KEY_F2 => Some(2),
+        keysyms::KEY_F3 => Some(3),
+        keysyms::KEY_F4 => Some(4),
+        keysyms::KEY_F5 => Some(5),
+        keysyms::KEY_F6 => Some(6),
+        keysyms::KEY_F7 => Some(7),
+        keysyms::KEY_F8 => Some(8),
+        keysyms::KEY_F9 => Some(9),
+        keysyms::KEY_F10 => Some(10),
+        keysyms::KEY_F11 => Some(11),
+        keysyms::KEY_F12 => Some(12),
+        _ => None,
+    }
 }
 
 fn compositor_pointer_grab_start_data(
@@ -76,6 +108,25 @@ fn pointer_button_debug_enabled() -> bool {
 }
 
 const POINTER_TRAILING_EDGE_INSET: f64 = 0.5;
+
+/// Keep a motion that starts inside `area` from leaving it. A motion that
+/// starts outside (the window just appeared under the pointer) is left alone.
+fn confine_motion_to_area(
+    previous: Point<f64, Logical>,
+    pos: Point<f64, Logical>,
+    area: crate::ssd::LogicalRect,
+) -> Point<f64, Logical> {
+    let (left, top) = (f64::from(area.x), f64::from(area.y));
+    let right = left + f64::from(area.width) - POINTER_TRAILING_EDGE_INSET;
+    let bottom = top + f64::from(area.height) - POINTER_TRAILING_EDGE_INSET;
+    let inside = |point: Point<f64, Logical>| {
+        (left..=right).contains(&point.x) && (top..=bottom).contains(&point.y)
+    };
+    if right < left || bottom < top || !inside(previous) {
+        return pos;
+    }
+    Point::from((pos.x.clamp(left, right), pos.y.clamp(top, bottom)))
+}
 
 /// Projects a logical pointer position onto the union of all output rectangles.
 ///
@@ -132,6 +183,68 @@ fn modifier_class_of_keysym(keysym: u32) -> Option<crate::runtime_key_binding::M
         keysyms::KEY_Alt_L | keysyms::KEY_Alt_R => Some(ModifierClass::Alt),
         keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => Some(ModifierClass::Shift),
         _ => None,
+    }
+}
+
+impl ShojiWM {
+    /// Record the keyboard's modifier state and queue the `transparent`
+    /// release bindings of every modifier it lets go of, whatever changed it:
+    /// a key release, a virtual keyboard's `modifiers` request, or a keymap
+    /// switch. Not while the session is locked or an input grab takes the
+    /// keyboard, like every other binding.
+    pub(crate) fn set_keyboard_modifiers(
+        &mut self,
+        modifiers: smithay::input::keyboard::ModifiersState,
+    ) {
+        use crate::runtime_key_binding::ModifierClass;
+        let previous = std::mem::replace(&mut self.current_keyboard_modifiers, modifiers);
+        if self.session_lock_active || self.runtime_input_grab.is_some() {
+            return;
+        }
+        for (class, was_down, is_down) in [
+            (ModifierClass::Ctrl, previous.ctrl, modifiers.ctrl),
+            (ModifierClass::Alt, previous.alt, modifiers.alt),
+            (ModifierClass::Shift, previous.shift, modifiers.shift),
+            (ModifierClass::Logo, previous.logo, modifiers.logo),
+        ] {
+            if !was_down || is_down {
+                continue;
+            }
+            for binding in &self.runtime_key_bindings {
+                if binding.transparent && binding.shortcut.modifier_class() == Some(class) {
+                    self.pending_tap_binding_ids.push(binding.id.clone());
+                }
+            }
+        }
+    }
+
+    /// Run the modifier bindings queued by key input or a modifier change.
+    pub(crate) fn run_pending_modifier_bindings(&mut self) {
+        for id in std::mem::take(&mut self.pending_tap_binding_ids) {
+            self.run_runtime_key_binding(&id, false);
+        }
+    }
+
+    /// What the keyboard filter answers for a binding its key matched: the
+    /// key is taken for it, or left to the client with the binding kept for
+    /// [`Self::take_non_consuming_key_binding`].
+    fn key_binding_filter_result(
+        &mut self,
+        binding: &crate::runtime_key_binding::CompiledRuntimeKeyBinding,
+    ) -> FilterResult<KeyboardAction> {
+        if binding.non_consuming {
+            self.non_consuming_key_binding_id = Some(binding.id.clone());
+            FilterResult::Forward
+        } else {
+            FilterResult::Intercept(KeyboardAction::RuntimeKeyBinding(binding.id.clone()))
+        }
+    }
+
+    /// The binding to run for a key the filter forwarded.
+    fn take_non_consuming_key_binding(&mut self) -> Option<KeyboardAction> {
+        self.non_consuming_key_binding_id
+            .take()
+            .map(KeyboardAction::RuntimeKeyBinding)
     }
 }
 
@@ -283,19 +396,128 @@ impl ShojiWM {
         event: &I::KeyboardKeyEvent,
         serial: Serial,
     ) {
-        let _ = self.seat.get_keyboard().unwrap().input(
+        let pressed = event.state() == KeyState::Pressed;
+        let phase = if pressed {
+            crate::runtime_key_binding::RuntimeKeyBindingPhase::Press
+        } else {
+            crate::runtime_key_binding::RuntimeKeyBindingPhase::Release
+        };
+        let locked_bindings = self
+            .runtime_key_bindings
+            .iter()
+            .filter(|binding| binding.locked)
+            .cloned()
+            .collect::<Vec<_>>();
+        let action = self.seat.get_keyboard().unwrap().input(
             self,
             event.key_code(),
             event.state(),
             serial,
             Event::time_msec(event),
-            |data, modifiers, _handle| {
+            |data, modifiers, handle| {
                 data.current_keyboard_modifiers = *modifiers;
                 data.publish_xwayland_positions();
-                FilterResult::<KeyboardAction>::Forward
+                // VT switching stays available: it shows another VT, not the
+                // session, and it is the way out when the locker never shows
+                // up (e.g. a session started locked whose locker failed).
+                if let Some(vt) = vt_switch_target(modifiers, &handle).filter(|_| pressed) {
+                    return FilterResult::Intercept(KeyboardAction::ChangeVt(vt));
+                }
+                let keycode = data.bind_keycode(&handle);
+                match locked_bindings
+                    .iter()
+                    .find(|binding| binding.matches(phase, modifiers, &handle, keycode))
+                {
+                    Some(binding) => data.key_binding_filter_result(binding),
+                    None => FilterResult::Forward,
+                }
             },
         );
+        let action = self.take_non_consuming_key_binding().or(action);
+        match action {
+            Some(KeyboardAction::ChangeVt(vt)) => self.change_vt(vt),
+            Some(KeyboardAction::RuntimeKeyBinding(binding_id)) => {
+                self.run_runtime_key_binding(&binding_id, false);
+                if pressed {
+                    self.start_key_binding_repeat(event.key_code(), &binding_id);
+                }
+            }
+            _ => {}
+        }
         let _ = self.display_handle.flush_clients();
+    }
+
+    /// Stop repeating a held binding: another key went down, its own key
+    /// came up, or the session went away.
+    pub fn stop_key_binding_repeat(&mut self) {
+        if let Some(repeat) = self.key_binding_repeat.take() {
+            self.loop_handle.remove(repeat.timer);
+        }
+    }
+
+    fn stop_key_binding_repeat_for_key(&mut self, keycode: Keycode, state: KeyState) {
+        let ends_repeat = match state {
+            KeyState::Pressed => true,
+            KeyState::Released => self
+                .key_binding_repeat
+                .as_ref()
+                .is_some_and(|repeat| repeat.keycode == keycode),
+        };
+        if ends_repeat {
+            self.stop_key_binding_repeat();
+        }
+    }
+
+    /// After `binding_id` fired on the press of `keycode`, fire it again at
+    /// the keyboard's repeat delay and rate while the key stays down, if the
+    /// binding asked for that.
+    fn start_key_binding_repeat(&mut self, keycode: Keycode, binding_id: &str) {
+        self.stop_key_binding_repeat();
+        if !self
+            .runtime_key_bindings
+            .iter()
+            .any(|binding| binding.id == binding_id && binding.repeat)
+        {
+            return;
+        }
+        let (rate, delay) = self.keyboard_repeat_info;
+        if rate <= 0 {
+            return;
+        }
+        let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(rate));
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+            std::time::Duration::from_millis(u64::from(delay.max(0).unsigned_abs())),
+        );
+        let id = binding_id.to_string();
+        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
+            let held = state
+                .seat
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.pressed_keys().contains(&keycode));
+            let allowed = state.runtime_key_bindings.iter().any(|binding| {
+                binding.id == id && binding.repeat && (binding.locked || !state.session_lock_active)
+            });
+            if !held || !allowed {
+                state.key_binding_repeat = None;
+                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+            }
+            state.run_runtime_key_binding(&id, true);
+            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(interval)
+        });
+        match inserted {
+            Ok(timer) => self.key_binding_repeat = Some(KeyBindingRepeat { keycode, timer }),
+            Err(error) => warn!(?error, binding_id, "failed to start key binding repeat"),
+        }
+    }
+
+    fn change_vt(&mut self, vt: i32) {
+        if let Some(ref mut session) = self.tty_session {
+            if let Err(err) = session.change_vt(vt) {
+                warn!(?err, vt, "failed to change VT");
+            }
+        } else {
+            debug!(vt, "ignoring VT change req (no tty  session)")
+        }
     }
 
     fn forward_locked_pointer_motion(
@@ -359,14 +581,15 @@ impl ShojiWM {
 
     /// Invoke a runtime key binding handler by id and apply the resulting
     /// runtime config/state changes. Shared by the normal (intercepted) key
-    /// path and the modifier-tap (forwarded) path.
-    fn run_runtime_key_binding(&mut self, binding_id: &str) {
+    /// path and the modifier-tap (forwarded) path. `repeat` when it runs
+    /// again because the binding's key is held.
+    fn run_runtime_key_binding(&mut self, binding_id: &str, repeat: bool) {
         let now_ms = std::time::Duration::from(self.clock.now()).as_millis() as u64;
         self.sync_runtime_display_state();
-        match self
-            .config_runtime
-            .invoke_key_binding(binding_id, now_ms)
-        {
+        crate::runtime_key_binding::set_repeat(repeat);
+        let invocation = self.config_runtime.invoke_key_binding(binding_id, now_ms);
+        crate::runtime_key_binding::set_repeat(false);
+        match invocation {
             Ok(invocation) => {
                 self.drain_runtime_host_messages();
                 if invocation.dirty {
@@ -399,7 +622,7 @@ impl ShojiWM {
         }
     }
 
-    fn dispatch_pointer_move_events(
+    pub(crate) fn dispatch_pointer_move_events(
         &mut self,
         previous_pos: smithay::utils::Point<f64, smithay::utils::Logical>,
         pos: smithay::utils::Point<f64, smithay::utils::Logical>,
@@ -489,6 +712,8 @@ impl ShojiWM {
         if transitions.is_empty() {
             return;
         }
+        // The config hears about the motion before the region it led into.
+        self.flush_pointer_dispatch();
         let now_ms = std::time::Duration::from(self.clock.now()).as_millis() as u64;
         for transition in transitions {
             let event = PointerRegionEventSnapshot {
@@ -502,7 +727,11 @@ impl ShojiWM {
             match self.config_runtime.pointer_region(&event, now_ms) {
                 Ok(invocation) => self.handle_runtime_pointer_move_invocation(invocation),
                 Err(error) => {
-                    tracing::warn!(?error, region = event.id, "runtime pointer region event failed");
+                    tracing::warn!(
+                        ?error,
+                        region = event.id,
+                        "runtime pointer region event failed"
+                    );
                 }
             }
         }
@@ -549,6 +778,41 @@ impl ShojiWM {
         self.update_decoration_cursor_icon(pointer.current_location());
     }
 
+    /// The on-screen client area of the window under the pointer, when its
+    /// config sets `confinePointer` and it has keyboard focus. Ignoring app
+    /// locks releases it like a client's own confinement.
+    ///
+    /// A pointer grab other than a held button releases it too: a modifier
+    /// resize could not drag the edge past where it is now, and a menu of the
+    /// window could not be reached where it hangs outside the window.
+    fn confine_pointer_window_area(&self) -> Option<crate::ssd::LogicalRect> {
+        if self.app_lock_ignored {
+            return None;
+        }
+        let grabbed = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.with_grab(|_, grab| !grab.is::<ClickGrab<ShojiWM>>()));
+        if grabbed == Some(true) {
+            return None;
+        }
+        let (surface, _) = self.pointer_contents.surface.as_ref()?;
+        let window = self.window_for_pointer_surface(surface)?;
+        let decoration = self.window_decorations.get(&window)?;
+        if !decoration.managed_window.confine_pointer {
+            return None;
+        }
+        let focus = self.seat.get_keyboard()?.current_focus()?;
+        if !ShojiWM::window_matches_root_surface(&window, &focus) {
+            return None;
+        }
+        Some(transformed_rect(
+            decoration.client_rect,
+            decoration.layout.root.rect,
+            decoration.visual_transform,
+        ))
+    }
+
     /// Whether the pointer is over a surface whose lock or confinement is
     /// being ignored right now.
     fn app_lock_released_under_pointer(&self, contents: &crate::state::PointerContents) -> bool {
@@ -570,7 +834,10 @@ impl ShojiWM {
     /// motion would (focus, hover, pointer regions) without reporting it to
     /// `onPointerMove`. Ignored while a client holds the pointer locked or
     /// confined, while a button is held, and while the session is locked.
-    pub(crate) fn set_cursor_position(&mut self, target: crate::cursor::RuntimeCursorPositionTarget) {
+    pub(crate) fn set_cursor_position(
+        &mut self,
+        target: crate::cursor::RuntimeCursorPositionTarget,
+    ) {
         use crate::cursor::RuntimeCursorPositionTarget;
 
         let Some(pointer) = self.seat.get_pointer() else {
@@ -785,13 +1052,20 @@ impl ShojiWM {
         let Some(grab) = self.runtime_input_grab.take() else {
             return;
         };
-        info!(grab_id = grab.id, reason = cancel_reason, "input grab ended");
+        info!(
+            grab_id = grab.id,
+            reason = cancel_reason,
+            "input grab ended"
+        );
         if let Some(reason) = cancel_reason {
             let event = InputGrabEventSnapshot::Cancel {
                 reason: reason.to_owned(),
             };
             let now_ms = self.input_grab_now_ms();
-            match self.config_runtime.input_grab_event(grab.id, &event, now_ms) {
+            match self
+                .config_runtime
+                .input_grab_event(grab.id, &event, now_ms)
+            {
                 Ok(invocation) => self.handle_runtime_pointer_move_invocation(invocation),
                 Err(error) => warn!(?error, "runtime input grab cancel failed"),
             }
@@ -807,10 +1081,16 @@ impl ShojiWM {
             return;
         };
         let now_ms = self.input_grab_now_ms();
-        match self.config_runtime.input_grab_event(grab_id, &event, now_ms) {
+        match self
+            .config_runtime
+            .input_grab_event(grab_id, &event, now_ms)
+        {
             Ok(invocation) => self.handle_runtime_pointer_move_invocation(invocation),
             Err(error) => {
-                warn!(?error, "runtime input grab event failed; releasing the grab");
+                warn!(
+                    ?error,
+                    "runtime input grab event failed; releasing the grab"
+                );
                 self.end_runtime_input_grab(Some("error"));
             }
         }
@@ -915,6 +1195,43 @@ impl ShojiWM {
         }
     }
 
+    fn dispatch_gesture_pinch(
+        &mut self,
+        phase: GestureSwipePhaseSnapshot,
+        timestamp: u64,
+        scale: f64,
+        rotation: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) {
+        if !self.runtime_gesture_pinch_async_enabled {
+            return;
+        }
+        let pointer_position = self
+            .seat
+            .get_pointer()
+            .map(|pointer| pointer.current_location());
+        let output_name = pointer_position
+            .and_then(|position| self.output_at_point(position))
+            .map(|output| output.name());
+        let event = crate::ssd::GesturePinchEventSnapshot {
+            phase,
+            fingers: self.runtime_gesture_pinch_fingers,
+            scale,
+            rotation,
+            delta_x,
+            delta_y,
+            position: pointer_position.map(|position| PointerMovePointSnapshot {
+                x: position.x,
+                y: position.y,
+            }),
+            output_name,
+            timestamp,
+        };
+        let now_ms = std::time::Duration::from(self.clock.now()).as_millis() as u64;
+        self.config_runtime.gesture_pinch_async(event, now_ms);
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         // Any focus decision made under here traces back to a key press, a
         // pointer press or a gesture — including the config's own
@@ -923,8 +1240,25 @@ impl ShojiWM {
         // user asked for this window" from "an application asked for itself".
         // Saved and restored rather than cleared so the flag survives nesting.
         let previous = std::mem::replace(&mut self.user_input_in_flight, true);
+        let keyboard = matches!(event, InputEvent::Keyboard { .. });
+        let pointer_motion = matches!(
+            event,
+            InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+        );
+        // The config must not see this event before the motion that led up to it.
+        if !pointer_motion {
+            self.flush_pointer_dispatch();
+        }
         self.process_input_event_inner(event);
+        if pointer_motion {
+            self.pump_pointer_dispatch();
+        }
         self.user_input_in_flight = previous;
+        // Caps Lock and Num Lock reach the config at once, not at the next
+        // scheduler tick.
+        if keyboard {
+            self.sync_keyboard_state();
+        }
         if !previous {
             self.input_woke_outputs = false;
         }
@@ -940,10 +1274,16 @@ impl ShojiWM {
         self.publish_xwayland_positions();
 
         match event {
+            InputEvent::DeviceRemoved { device } => {
+                let device_id = device.id();
+                self.consumed_pointer_buttons
+                    .retain(|(id, _)| id != &device_id);
+            }
             InputEvent::Keyboard { event, .. } => {
                 let device = event.device();
                 crate::runtime_input::apply_keyboard_config_for_backend_device(self, &device);
                 let serial = SERIAL_COUNTER.next_serial();
+                self.stop_key_binding_repeat_for_key(event.key_code(), event.state());
                 if self.session_lock_active {
                     self.forward_locked_keyboard_event::<I>(&event, serial);
                     return;
@@ -979,7 +1319,7 @@ impl ShojiWM {
                         serial,
                         time,
                         |data, modifiers, handle| {
-                            data.current_keyboard_modifiers = *modifiers;
+                            data.set_keyboard_modifiers(*modifiers);
 
                             // --- modifier-only tap detection ---
                             // If no other key/button is pressed between press and
@@ -989,46 +1329,29 @@ impl ShojiWM {
                             let tap_class = handle
                                 .raw_latin_sym_or_raw_current_sym()
                                 .and_then(|sym| modifier_class_of_keysym(sym.raw()));
+                            let key = handle.raw_code().raw();
                             match key_phase {
                                 crate::runtime_key_binding::RuntimeKeyBindingPhase::Press => {
-                                    let was_idle = data.tap_pressed_keys == 0;
-                                    data.tap_pressed_keys += 1;
-                                    match tap_class {
-                                        Some(class) if was_idle => {
-                                            data.tap_armed_modifier = Some(class);
-                                            data.tap_armed_at = time;
-                                            data.tap_interrupted = false;
-                                        }
-                                        _ => {
-                                            data.tap_interrupted = true;
-                                        }
-                                    }
+                                    data.modifier_tap.press(key, tap_class, time);
                                 }
                                 crate::runtime_key_binding::RuntimeKeyBindingPhase::Release => {
-                                    if let Some(class) = tap_class
-                                        && data.tap_armed_modifier == Some(class)
-                                        && !data.tap_interrupted
+                                    if let Some(tap) =
+                                        data.modifier_tap.release(key, tap_class, time)
                                     {
-                                        let held_ms = time.wrapping_sub(data.tap_armed_at);
                                         for binding in runtime_key_bindings.iter() {
                                             if binding.phase
                                                 == crate::runtime_key_binding::RuntimeKeyBindingPhase::Release
+                                                && !binding.transparent
                                                 && binding.shortcut.modifier_class()
-                                                    == Some(class)
+                                                    == Some(tap.class)
                                                 && binding
                                                     .within_ms
-                                                    .is_none_or(|within| held_ms <= within)
+                                                    .is_none_or(|within| tap.held_ms <= within)
                                             {
                                                 data.pending_tap_binding_ids
                                                     .push(binding.id.clone());
                                             }
                                         }
-                                    }
-                                    data.tap_pressed_keys =
-                                        data.tap_pressed_keys.saturating_sub(1);
-                                    if data.tap_pressed_keys == 0 {
-                                        data.tap_armed_modifier = None;
-                                        data.tap_interrupted = false;
                                     }
                                 }
                             }
@@ -1038,7 +1361,7 @@ impl ShojiWM {
                             // VT switch). Releases of keys held when the grab
                             // started also reach the client that saw the press.
                             if let Some(grab) = data.runtime_input_grab.as_mut() {
-                                data.tap_interrupted = true;
+                                data.modifier_tap.interrupt();
                                 let raw = handle.raw_latin_sym_or_raw_current_sym();
                                 let builtin = matches!(
                                     key_phase,
@@ -1105,14 +1428,12 @@ impl ShojiWM {
                                 return FilterResult::Intercept(KeyboardAction::DismissPopup);
                             }
 
-                            if let Some(binding_id) = runtime_key_bindings
+                            let keycode = data.bind_keycode(&handle);
+                            if let Some(binding) = runtime_key_bindings
                                 .iter()
-                                .find(|binding| binding.matches(key_phase, modifiers, &handle))
-                                .map(|binding| binding.id.clone())
+                                .find(|binding| binding.matches(key_phase, modifiers, &handle, keycode))
                             {
-                                return FilterResult::Intercept(KeyboardAction::RuntimeKeyBinding(
-                                    binding_id,
-                                ));
+                                return data.key_binding_filter_result(binding);
                             }
 
                             if matches!(
@@ -1163,26 +1484,7 @@ impl ShojiWM {
                             } else if matches!(
                                 key_phase,
                                 crate::runtime_key_binding::RuntimeKeyBindingPhase::Press,
-                            ) && modifiers.ctrl
-                                && modifiers.alt
-                                && !modifiers.shift
-                                && !modifiers.logo
-                                && let Some(raw) = handle.raw_latin_sym_or_raw_current_sym()
-                                && let Some(vt) = match raw.raw() {
-                                    keysyms::KEY_F1 => Some(1),
-                                    keysyms::KEY_F2 => Some(2),
-                                    keysyms::KEY_F3 => Some(3),
-                                    keysyms::KEY_F4 => Some(4),
-                                    keysyms::KEY_F5 => Some(5),
-                                    keysyms::KEY_F6 => Some(6),
-                                    keysyms::KEY_F7 => Some(7),
-                                    keysyms::KEY_F8 => Some(8),
-                                    keysyms::KEY_F9 => Some(9),
-                                    keysyms::KEY_F10 => Some(10),
-                                    keysyms::KEY_F11 => Some(11),
-                                    keysyms::KEY_F12 => Some(12),
-                                    _ => None,
-                                }
+                            ) && let Some(vt) = vt_switch_target(modifiers, &handle)
                             {
                                 FilterResult::Intercept(KeyboardAction::ChangeVt(vt))
                             } else {
@@ -1192,6 +1494,7 @@ impl ShojiWM {
                         },
                     )
                     .unwrap_or(KeyboardAction::Forward);
+                let action = self.take_non_consuming_key_binding().unwrap_or(action);
                 self.refresh_app_lock_ignored();
 
                 match action {
@@ -1199,20 +1502,15 @@ impl ShojiWM {
                     KeyboardAction::DismissPopup => self.dismiss_popup_on_escape(),
                     KeyboardAction::ReloadConfig => self.reload_decoration_runtime(),
                     KeyboardAction::RuntimeKeyBinding(binding_id) => {
-                        self.run_runtime_key_binding(&binding_id);
+                        self.run_runtime_key_binding(&binding_id, false);
+                        if event.state() == KeyState::Pressed {
+                            self.start_key_binding_repeat(event.key_code(), &binding_id);
+                        }
                     }
                     KeyboardAction::LogMarker(digit) => {
                         tracing::info!(marker = digit, "log marker");
                     }
-                    KeyboardAction::ChangeVt(vt) => {
-                        if let Some(ref mut session) = self.tty_session {
-                            if let Err(err) = session.change_vt(vt) {
-                                warn!(?err, vt, "failed to change VT");
-                            }
-                        } else {
-                            debug!(vt, "ignoring VT change req (no tty  session)")
-                        }
-                    }
+                    KeyboardAction::ChangeVt(vt) => self.change_vt(vt),
                     KeyboardAction::Forward => {}
                 }
 
@@ -1220,13 +1518,8 @@ impl ShojiWM {
                     self.dispatch_input_grab_event(event);
                 }
 
-                // Fire any modifier-only tap bindings queued above (the release was already forwarded).
-                if !self.pending_tap_binding_ids.is_empty() {
-                    let ids = std::mem::take(&mut self.pending_tap_binding_ids);
-                    for id in ids {
-                        self.run_runtime_key_binding(&id);
-                    }
-                }
+                // Modifier bindings queued above; the release was already forwarded.
+                self.run_pending_modifier_bindings();
             }
             InputEvent::PointerMotion { event, .. } => {
                 let pointer = self.seat.get_pointer().unwrap();
@@ -1240,31 +1533,32 @@ impl ShojiWM {
                 let mut confine_region = None;
 
                 if let Some((surface, surface_origin)) = under.as_ref()
-                    && pointer.current_focus().as_ref() == Some(surface) {
-                        with_pointer_constraint(surface, &pointer, |constraint| {
-                            let Some(constraint) =
-                                constraint.filter(|constraint| constraint.is_active())
-                            else {
-                                return;
-                            };
-                            if !constraint.region().is_none_or(|region| {
-                                // Floor, not round: the pointer clamp above can
-                                // sit half a logical pixel inside the trailing
-                                // edge, and rounding would carry that back out
-                                // of the region it is actually within.
-                                region.contains((previous_pos - *surface_origin).to_i32_floor())
-                            }) {
-                                return;
+                    && pointer.current_focus().as_ref() == Some(surface)
+                {
+                    with_pointer_constraint(surface, &pointer, |constraint| {
+                        let Some(constraint) =
+                            constraint.filter(|constraint| constraint.is_active())
+                        else {
+                            return;
+                        };
+                        if !constraint.region().is_none_or(|region| {
+                            // Floor, not round: the pointer clamp above can
+                            // sit half a logical pixel inside the trailing
+                            // edge, and rounding would carry that back out
+                            // of the region it is actually within.
+                            region.contains((previous_pos - *surface_origin).to_i32_floor())
+                        }) {
+                            return;
+                        }
+                        match &*constraint {
+                            PointerConstraint::Locked(_) => pointer_locked = true,
+                            PointerConstraint::Confined(confined) => {
+                                pointer_confined = true;
+                                confine_region = confined.region().cloned();
                             }
-                            match &*constraint {
-                                PointerConstraint::Locked(_) => pointer_locked = true,
-                                PointerConstraint::Confined(confined) => {
-                                    pointer_confined = true;
-                                    confine_region = confined.region().cloned();
-                                }
-                            }
-                        });
-                    }
+                        }
+                    });
+                }
 
                 if pointer_locked {
                     self.publish_xwayland_positions();
@@ -1317,6 +1611,11 @@ impl ShojiWM {
                     self.input_grab_pointer_motion(previous_pos, pos, event.time_msec());
                     return;
                 }
+
+                let pos = match self.confine_pointer_window_area() {
+                    Some(area) => confine_motion_to_area(previous_pos, pos, area),
+                    None => pos,
+                };
 
                 let next_contents = self.pointer_contents_at(pos);
                 if pointer_confined {
@@ -1383,7 +1682,7 @@ impl ShojiWM {
                 pointer.frame(self);
                 self.activate_pointer_constraint_at(pos);
 
-                self.dispatch_pointer_move_events(previous_pos, pos, event.time_msec());
+                self.queue_pointer_move_dispatch(previous_pos, pos, event.time_msec());
                 self.update_pointer_regions(
                     pos,
                     previous_pos + motion_delta - pos,
@@ -1446,7 +1745,7 @@ impl ShojiWM {
                 self.publish_xwayland_positions();
                 pointer.frame(self);
                 self.activate_pointer_constraint_at(pos);
-                self.dispatch_pointer_move_events(previous_pos, pos, event.time_msec());
+                self.queue_pointer_move_dispatch(previous_pos, pos, event.time_msec());
                 // An absolute device cannot push past the layout edge.
                 self.update_pointer_regions(pos, Point::default(), event.time_msec());
                 self.update_decoration_hover_target(pos);
@@ -1465,9 +1764,21 @@ impl ShojiWM {
 
                 let button_state = event.state();
 
+                let button_key = (event.device().id(), button);
+                // The client never saw the intercepted press; do not send its release,
+                // even if Super was released or the session was locked in between.
+                if button_state == ButtonState::Released
+                    && self.consumed_pointer_buttons.remove(&button_key)
+                {
+                    return;
+                }
+                if self.consumed_pointer_buttons.contains(&button_key) {
+                    return;
+                }
+
                 // A pointer button press cancels a pending modifier tap (e.g. Super+drag).
                 if matches!(button_state, ButtonState::Pressed) {
-                    self.tap_interrupted = true;
+                    self.modifier_tap.interrupt();
                 }
 
                 if pointer_button_debug_enabled() {
@@ -1500,7 +1811,43 @@ impl ShojiWM {
                 }
                 if self.runtime_input_grab.is_some() {
                     self.input_grab_pointer_button(button, button_state, event.time_msec());
+                    // A grab can start while a button is held: a decoration's press handler
+                    // starts it. That press opened the pointer's implicit grab, and only the
+                    // release ends it; kept from the pointer, the release left it open, and the
+                    // next press was taken for a press of a button already down and lost. The
+                    // grab took the pointer's focus, so the release reaches no client.
+                    if button_state == ButtonState::Released && pointer.is_grabbed() {
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            },
+                        );
+                        pointer.frame(self);
+                    }
                     return;
+                }
+
+                if button_state == ButtonState::Pressed {
+                    let binding = self
+                        .runtime_key_bindings
+                        .iter()
+                        .find(|binding| {
+                            binding.matches_mouse_button(button, &self.current_keyboard_modifiers)
+                        })
+                        .map(|binding| (binding.id.clone(), binding.non_consuming));
+                    if let Some((binding_id, non_consuming)) = binding {
+                        if non_consuming {
+                            self.run_runtime_key_binding(&binding_id, false);
+                        } else {
+                            self.consumed_pointer_buttons.insert(button_key);
+                            self.run_runtime_key_binding(&binding_id, false);
+                            return;
+                        }
+                    }
                 }
 
                 // SSD `<Popup>`s hear about every press: anchors pressed
@@ -1835,9 +2182,7 @@ impl ShojiWM {
                                     },
                                 );
                                 if let Err(error) =
-                                    crate::backend::tty::capture_live_snapshot_for_close(
-                                        self, &window,
-                                    )
+                                    crate::backend::capture_live_snapshot_for_close(self, &window)
                                 {
                                     warn!(
                                         ?error,
@@ -1924,18 +2269,9 @@ impl ShojiWM {
                                 ) {
                                     self.drain_runtime_host_messages();
                                     self.apply_runtime_handler_invocation(&window, &invocation);
-
-                                    if invocation.invoked {
-                                        self.mark_runtime_dirty_windows(
-                                            invocation.dirty_window_ids,
-                                            invocation.dirty_managed_window_ids,
-                                            &invocation.dirty_window_node_ids,
-                                        );
-                                        self.runtime_scheduler_enabled =
-                                            invocation.next_poll_in_ms.is_some();
-                                        self.apply_runtime_window_actions(invocation.actions);
-                                        self.schedule_redraw();
-                                    }
+                                    // Applied whether or not the handler ran: see
+                                    // apply_runtime_handler_mutation.
+                                    self.apply_runtime_handler_mutation(invocation);
                                 }
                             }
                             DecorationHitTestResult::Move => {
@@ -2212,7 +2548,7 @@ impl ShojiWM {
                 if source == AxisSource::Wheel
                     && (horizontal_amount != 0.0 || vertical_amount != 0.0)
                 {
-                    self.tap_interrupted = true;
+                    self.modifier_tap.interrupt();
                     use crate::runtime_key_binding::RuntimeWheelDirection;
                     let vertical_direction = if vertical_amount < 0.0 {
                         Some(RuntimeWheelDirection::Up)
@@ -2235,15 +2571,13 @@ impl ShojiWM {
                             self.runtime_key_bindings
                                 .iter()
                                 .find(|binding| {
-                                    binding.matches_wheel(
-                                        direction,
-                                        &self.current_keyboard_modifiers,
-                                    )
+                                    binding
+                                        .matches_wheel(direction, &self.current_keyboard_modifiers)
                                 })
                                 .map(|binding| binding.id.clone())
                         });
                     if let Some(binding_id) = binding_id {
-                        self.run_runtime_key_binding(&binding_id);
+                        self.run_runtime_key_binding(&binding_id, false);
                         return;
                     }
                 }
@@ -2287,20 +2621,23 @@ impl ShojiWM {
                     velocity_y: 0.0,
                     grabbed,
                 });
-                self.dispatch_gesture_swipe_events(GestureSwipeEventSnapshot {
-                    phase: GestureSwipePhaseSnapshot::Begin,
-                    fingers,
-                    position,
-                    delta_x: 0.0,
-                    delta_y: 0.0,
-                    total_x: 0.0,
-                    total_y: 0.0,
-                    velocity_x: 0.0,
-                    velocity_y: 0.0,
-                    output_name,
-                    device,
-                    timestamp,
-                }, grabbed);
+                self.dispatch_gesture_swipe_events(
+                    GestureSwipeEventSnapshot {
+                        phase: GestureSwipePhaseSnapshot::Begin,
+                        fingers,
+                        position,
+                        delta_x: 0.0,
+                        delta_y: 0.0,
+                        total_x: 0.0,
+                        total_y: 0.0,
+                        velocity_x: 0.0,
+                        velocity_y: 0.0,
+                        output_name,
+                        device,
+                        timestamp,
+                    },
+                    grabbed,
+                );
             }
             InputEvent::GestureSwipeUpdate { event, .. } => {
                 let grabbed = self
@@ -2347,20 +2684,23 @@ impl ShojiWM {
                 let total_y = gesture.total_y;
                 let velocity_x = gesture.velocity_x;
                 let velocity_y = gesture.velocity_y;
-                self.dispatch_gesture_swipe_events(GestureSwipeEventSnapshot {
-                    phase: GestureSwipePhaseSnapshot::Update,
-                    fingers,
-                    position,
-                    delta_x,
-                    delta_y,
-                    total_x,
-                    total_y,
-                    velocity_x,
-                    velocity_y,
-                    output_name,
-                    device,
-                    timestamp,
-                }, grabbed);
+                self.dispatch_gesture_swipe_events(
+                    GestureSwipeEventSnapshot {
+                        phase: GestureSwipePhaseSnapshot::Update,
+                        fingers,
+                        position,
+                        delta_x,
+                        delta_y,
+                        total_x,
+                        total_y,
+                        velocity_x,
+                        velocity_y,
+                        output_name,
+                        device,
+                        timestamp,
+                    },
+                    grabbed,
+                );
             }
             InputEvent::GestureSwipeEnd { event, .. } => {
                 let grabbed = self
@@ -2394,24 +2734,75 @@ impl ShojiWM {
                 let Some(gesture) = self.runtime_gesture_swipe.take() else {
                     return;
                 };
-                self.dispatch_gesture_swipe_events(GestureSwipeEventSnapshot {
-                    phase: if event.cancelled() {
-                        GestureSwipePhaseSnapshot::Cancel
-                    } else {
-                        GestureSwipePhaseSnapshot::End
+                self.dispatch_gesture_swipe_events(
+                    GestureSwipeEventSnapshot {
+                        phase: if event.cancelled() {
+                            GestureSwipePhaseSnapshot::Cancel
+                        } else {
+                            GestureSwipePhaseSnapshot::End
+                        },
+                        fingers: gesture.fingers,
+                        position,
+                        delta_x: 0.0,
+                        delta_y: 0.0,
+                        total_x: gesture.total_x,
+                        total_y: gesture.total_y,
+                        velocity_x: gesture.velocity_x,
+                        velocity_y: gesture.velocity_y,
+                        output_name,
+                        device,
+                        timestamp,
                     },
-                    fingers: gesture.fingers,
-                    position,
-                    delta_x: 0.0,
-                    delta_y: 0.0,
-                    total_x: gesture.total_x,
-                    total_y: gesture.total_y,
-                    velocity_x: gesture.velocity_x,
-                    velocity_y: gesture.velocity_y,
-                    output_name,
-                    device,
-                    timestamp,
-                }, grabbed);
+                    grabbed,
+                );
+            }
+            // Pinches go to the config only (no client takes them).
+            InputEvent::GesturePinchBegin { event, .. } => {
+                self.runtime_gesture_pinch_fingers = event.fingers();
+                self.dispatch_gesture_pinch(
+                    GestureSwipePhaseSnapshot::Begin,
+                    u64::from(event.time_msec()),
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+            }
+            InputEvent::GesturePinchUpdate { event, .. } => {
+                self.dispatch_gesture_pinch(
+                    GestureSwipePhaseSnapshot::Update,
+                    u64::from(event.time_msec()),
+                    event.scale(),
+                    event.rotation(),
+                    event.delta_x(),
+                    event.delta_y(),
+                );
+            }
+            InputEvent::GesturePinchEnd { event, .. } => {
+                let phase = if event.cancelled() {
+                    GestureSwipePhaseSnapshot::Cancel
+                } else {
+                    GestureSwipePhaseSnapshot::End
+                };
+                self.dispatch_gesture_pinch(
+                    phase,
+                    u64::from(event.time_msec()),
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                self.runtime_gesture_pinch_fingers = 0;
+            }
+            InputEvent::DeviceAdded { device }
+                if device.has_capability(smithay::backend::input::DeviceCapability::Switch) =>
+            {
+                self.switch_device_added();
+            }
+            InputEvent::SwitchToggle { event } => {
+                if event.switch() == Some(Switch::Lid) {
+                    self.lid_switch_toggled(event.state() == SwitchState::On);
+                }
             }
             _ => {}
         }
@@ -2441,9 +2832,7 @@ impl ShojiWM {
                     .remove(&runtime_action.window_id);
                 self.snapshot_dirty_window_ids
                     .remove(&runtime_action.window_id);
-                let _ = self
-                    .config_runtime
-                    .window_closed(&runtime_action.window_id);
+                let _ = self.config_runtime.window_closed(&runtime_action.window_id);
                 self.runtime_dirty_window_ids
                     .remove(&runtime_action.window_id);
                 self.runtime_managed_only_window_ids
@@ -2484,7 +2873,7 @@ impl ShojiWM {
             match runtime_action.action {
                 crate::ssd::WaylandWindowAction::Close => {
                     if let Err(error) =
-                        crate::backend::tty::capture_live_snapshot_for_close(self, &window)
+                        crate::backend::capture_live_snapshot_for_close(self, &window)
                     {
                         warn!(
                             window_id = runtime_action.window_id,
@@ -2513,6 +2902,17 @@ impl ShojiWM {
                 crate::ssd::WaylandWindowAction::Focus => {
                     let serial = SERIAL_COUNTER.next_serial();
                     self.focus_window(&window, serial);
+                }
+                crate::ssd::WaylandWindowAction::Unfocus => self.unfocus_window(&window),
+                crate::ssd::WaylandWindowAction::FocusOnRequest => {
+                    // The config answers for the pick, as a taskbar's client
+                    // does for its own: the window counts as used, and the
+                    // ordering of windows nobody has used yet does not
+                    // refuse it.
+                    self.note_window_user_input(&window);
+                    let previous = std::mem::replace(&mut self.user_input_in_flight, true);
+                    self.focus_window(&window, SERIAL_COUNTER.next_serial());
+                    self.user_input_in_flight = previous;
                 }
                 crate::ssd::WaylandWindowAction::FinalizeClose => {}
                 crate::ssd::WaylandWindowAction::ScheduleAnimation
@@ -2673,8 +3073,7 @@ impl ShojiWM {
         // actions can refresh ManagedWindow immediately, so stage the protocol state first. This
         // keeps that refresh from sending a configure with the new rect and the old Fullscreen
         // state. If no listener accepts the request, restore the pending state below.
-        let xdg_state_changed =
-            self.prepare_xdg_fullscreen_hint(window, &snapshot.id, fullscreen);
+        let xdg_state_changed = self.prepare_xdg_fullscreen_hint(window, &snapshot.id, fullscreen);
         let invoked = self.invoke_window_fullscreen_request_event(&snapshot, &event, now_ms);
         self.finish_xdg_fullscreen_hint(
             window,
@@ -3387,18 +3786,29 @@ impl ShojiWM {
         self.apply_runtime_handler_invocation(window, &invocation);
 
         let invoked = invocation.invoked;
-        if invoked {
-            self.mark_runtime_dirty_windows(
-                invocation.dirty_window_ids,
-                invocation.dirty_managed_window_ids,
-                &invocation.dirty_window_node_ids,
-            );
-            self.runtime_scheduler_enabled = invocation.next_poll_in_ms.is_some();
-            self.apply_runtime_window_actions(invocation.actions);
-            self.schedule_redraw();
-        }
-
+        self.apply_runtime_handler_mutation(invocation);
         invoked
+    }
+
+    /// The windows changed and the actions queued that a handler invocation
+    /// carries, applied whether or not the handler ran. The runtime hands
+    /// over every window changed since its last reply with each invocation
+    /// and takes them off its own dirty list: dropping them because this
+    /// handler no longer exists (a hover or press for a node just rebuilt)
+    /// leaves those changes unrefreshed, and the runtime only announces a
+    /// window again once its dirty set is empty, so it never does.
+    pub(crate) fn apply_runtime_handler_mutation(
+        &mut self,
+        invocation: crate::ssd::DecorationHandlerInvocation,
+    ) {
+        self.mark_runtime_dirty_windows(
+            invocation.dirty_window_ids,
+            invocation.dirty_managed_window_ids,
+            &invocation.dirty_window_node_ids,
+        );
+        self.runtime_scheduler_enabled = invocation.next_poll_in_ms.is_some();
+        self.apply_runtime_window_actions(invocation.actions);
+        self.schedule_redraw();
     }
 
     pub(crate) fn update_decoration_cursor_icon(
@@ -3427,7 +3837,8 @@ impl ShojiWM {
                     }
                     DecorationHitTestResult::Move
                     | DecorationHitTestResult::Action(_)
-                    | DecorationHitTestResult::Popup                    | DecorationHitTestResult::Outside => Some(CursorIcon::Default),
+                    | DecorationHitTestResult::Popup
+                    | DecorationHitTestResult::Outside => Some(CursorIcon::Default),
                     DecorationHitTestResult::ClientArea => None,
                 })
             })
@@ -3442,6 +3853,49 @@ impl ShojiWM {
     /// Focus `window` on the compositor's or the config's initiative.
     pub(crate) fn focus_window(&mut self, window: &smithay::desktop::Window, serial: Serial) {
         self.grant_window_keyboard_focus(window, None, serial);
+    }
+
+    /// Take the keyboard from `window` if it has it, and give it to no other
+    /// window until one is focused.
+    pub(crate) fn unfocus_window(&mut self, window: &smithay::desktop::Window) {
+        let holds = |owner: &Option<WlSurface>| {
+            owner
+                .as_ref()
+                .is_some_and(|root| Self::window_matches_root_surface(window, root))
+        };
+        // Behind the lock screen the owner is parked for `unlock` to hand back.
+        if self.session_lock_active {
+            if holds(&self.session_lock_focus_owner) {
+                self.session_lock_focus_owner = None;
+                self.window_keyboard_focus_released = true;
+            }
+            return;
+        }
+        if !holds(&self.window_keyboard_focus_owner) {
+            return;
+        }
+        if let Some(root) = Self::window_root_surface(window) {
+            // A menu of the window keeps the keyboard while its grab lasts, and
+            // the grab hands the keyboard back to the window when it ends.
+            // Drop the grab and close the menus.
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                let menu_holds_keyboard = keyboard.current_focus().is_some_and(|focus| {
+                    self.popups
+                        .find_popup(&focus)
+                        .and_then(|popup| find_popup_root_surface(&popup).ok())
+                        .is_some_and(|popup_root| popup_root == root)
+                });
+                if menu_holds_keyboard && keyboard.is_grabbed() {
+                    keyboard.unset_grab(self);
+                }
+            }
+            for (popup, _) in PopupManager::popups_for_surface(&root) {
+                let _ = PopupManager::dismiss_popup(&root, &popup);
+            }
+        }
+        self.set_window_keyboard_focus_target(None);
+        self.window_keyboard_focus_released = true;
+        self.update_keyboard_focus(SERIAL_COUNTER.next_serial());
     }
 
     /// Deliver the keyboard focus that was parked while a window had not
@@ -3491,6 +3945,9 @@ impl ShojiWM {
         surface: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         serial: Serial,
     ) {
+        // Asking for a window ends a release even behind the lock screen, so
+        // `unlock` elects one again.
+        self.window_keyboard_focus_released = false;
         // A window mapping or activating behind the lock screen must not
         // restack the session or pre-select who gets the keyboard at unlock.
         // `update_keyboard_focus` refuses to *deliver* focus while locked, but
@@ -3536,11 +3993,33 @@ impl ShojiWM {
         );
     }
 
+    /// Recompute what is under the pointer once the current dispatch is
+    /// done. Window layout runs from inside pointer grab handlers too, and the
+    /// pointer cannot be driven from within its own grab.
+    pub(crate) fn queue_pointer_focus_refresh(&mut self) {
+        if self.pointer_focus_refresh_queued {
+            return;
+        }
+        self.pointer_focus_refresh_queued = true;
+        self.loop_handle.insert_idle(|state| {
+            state.pointer_focus_refresh_queued = false;
+            let now_msec = std::time::Duration::from(state.clock.now()).as_millis() as u32;
+            state.refresh_pointer_focus(now_msec);
+        });
+    }
+
     pub(crate) fn refresh_pointer_focus(&mut self, time_msec: u32) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        if pointer.is_grabbed() || self.runtime_input_grab.is_some() {
+        // A data drag's grab takes the motion below and moves the drop target
+        // with it. Other grabs keep their focus.
+        let dragging = self
+            .dnd
+            .active
+            .as_ref()
+            .is_some_and(|drag| drag.device == crate::dnd::DragDevice::Pointer);
+        if (pointer.is_grabbed() && !dragging) || self.runtime_input_grab.is_some() {
             return;
         }
         if self.active_pointer_lock_focus(&pointer).is_some() {
@@ -3566,7 +4045,8 @@ impl ShojiWM {
             .surface
             .as_ref()
             .map(|(surface, _)| surface);
-        let stale = pointer.current_focus().as_ref() != desired_focus;
+        // A drag's grab keeps the pointer itself unfocused.
+        let stale = !dragging && pointer.current_focus().as_ref() != desired_focus;
         if changed || stale {
             let under = self.pointer_contents.surface.clone();
             self.publish_xwayland_positions();
@@ -3614,6 +4094,20 @@ impl ShojiWM {
         &mut self,
         location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
+        let keyboard_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        self.activate_pointer_constraint_with_keyboard_focus(location, keyboard_focus.as_ref());
+    }
+
+    /// `keyboard_focus` is passed in because the keyboard is locked while
+    /// smithay reports a focus change.
+    fn activate_pointer_constraint_with_keyboard_focus(
+        &mut self,
+        location: smithay::utils::Point<f64, smithay::utils::Logical>,
+        keyboard_focus: Option<&WlSurface>,
+    ) {
         if self.app_lock_ignored {
             return;
         }
@@ -3623,7 +4117,9 @@ impl ShojiWM {
         let Some((surface, surface_origin)) = self.surface_under(location) else {
             return;
         };
-        if pointer.current_focus().as_ref() != Some(&surface) {
+        if pointer.current_focus().as_ref() != Some(&surface)
+            || !surface_has_keyboard_focus(&surface, keyboard_focus)
+        {
             return;
         }
 
@@ -3640,6 +4136,46 @@ impl ShojiWM {
             }
         });
     }
+
+    /// A client's lock or confinement holds only while its surface has the
+    /// keyboard, as in sway and Hyprland: the keyboard moving to `focused`
+    /// releases the one under the pointer, or takes a persistent one back.
+    pub(crate) fn sync_pointer_constraint_with_keyboard_focus(
+        &mut self,
+        focused: Option<&WlSurface>,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some((surface, _)) = self.pointer_contents.surface.clone() else {
+            return;
+        };
+        if surface_has_keyboard_focus(&surface, focused) {
+            self.activate_pointer_constraint_with_keyboard_focus(
+                pointer.current_location(),
+                focused,
+            );
+            return;
+        }
+        with_pointer_constraint(&surface, &pointer, |constraint| {
+            if let Some(constraint) = constraint.filter(|constraint| constraint.is_active()) {
+                constraint.deactivate();
+            }
+        });
+    }
+}
+
+/// Whether the keyboard focus is `surface` or the surface it is a
+/// subsurface of.
+pub(crate) fn surface_has_keyboard_focus(
+    surface: &WlSurface,
+    keyboard_focus: Option<&WlSurface>,
+) -> bool {
+    let mut root = surface.clone();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+        root = parent;
+    }
+    keyboard_focus == Some(&root)
 }
 
 fn resize_edges_to_cursor_icon(edges: ResizeEdges) -> CursorIcon {
@@ -3673,6 +4209,39 @@ fn resize_edges_to_grab(edges: ResizeEdges) -> ResizeEdge {
         converted |= ResizeEdge::RIGHT;
     }
     converted
+}
+
+#[cfg(test)]
+mod confine_pointer_tests {
+    use super::confine_motion_to_area;
+    use crate::ssd::LogicalRect;
+    use smithay::utils::{Logical, Point};
+
+    fn point(x: f64, y: f64) -> Point<f64, Logical> {
+        Point::from((x, y))
+    }
+
+    #[test]
+    fn a_motion_from_inside_stops_at_the_window_edge() {
+        let area = LogicalRect::new(100, 50, 200, 100);
+        assert_eq!(
+            confine_motion_to_area(point(150.0, 100.0), point(500.0, -20.0), area),
+            point(299.5, 50.0)
+        );
+        assert_eq!(
+            confine_motion_to_area(point(150.0, 100.0), point(160.0, 110.0), area),
+            point(160.0, 110.0)
+        );
+    }
+
+    #[test]
+    fn a_motion_from_outside_is_left_alone() {
+        let area = LogicalRect::new(100, 50, 200, 100);
+        assert_eq!(
+            confine_motion_to_area(point(20.0, 20.0), point(150.0, 100.0), area),
+            point(150.0, 100.0)
+        );
+    }
 }
 
 #[cfg(test)]

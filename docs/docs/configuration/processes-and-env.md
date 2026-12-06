@@ -4,6 +4,24 @@ sidebar_position: 6
 
 # Processes & Environment
 
+## Session logs
+
+Session logs and Timescope profiles are stored in `$XDG_STATE_HOME/shoji_wm/logs/`,
+with `~/.local/state/shoji_wm/logs/` as the default. An empty or relative
+`XDG_STATE_HOME` is ignored. Set `SHOJI_LOG_DIR` before starting the compositor
+to override the complete directory; a relative override is resolved from its
+working directory. An empty override is ignored.
+
+The current session log is `latest.log`. Rotation and retention apply within
+the selected directory. The default-path change does not migrate or delete
+files under `~/shoji_wm/logs/`. Set `SHOJI_LOG_DIR` to that path to keep using
+it; normal rotation and retention then apply there.
+
+When the compositor stops answering, start it with `SHOJI_BACKTRACE_SIGNAL=1`
+and send `kill -USR2 <pid>`: the main thread, which runs the event loop, prints
+its backtrace to stderr. This works where a debugger cannot attach. It is off
+by default because the handler allocates inside a signal.
+
 ## Spawning processes
 
 `COMPOSITOR.process` launches external programs. There are three methods,
@@ -78,6 +96,63 @@ Every method takes a spec with a `command`, plus optional `cwd` and `env`:
   ```ts
   COMPOSITOR.process.spawn({command: ['kitty', '--title', 'My Terminal']});
   ```
+
+## Starting locked
+
+`COMPOSITOR.session.startLocked = true` starts the compositor with the session
+already locked: nothing but ext-session-lock surfaces is drawn, and input
+reaches only them, until a locker locks and then unlocks. With automatic login,
+the lock screen becomes the login screen and the desktop never shows first.
+
+ShojiWM does not draw a lock screen itself, so start a locker from the config —
+any ext-session-lock client works (Quickshell's `WlSessionLock`, hyprlock,
+swaylock, ...):
+
+```ts
+COMPOSITOR.session.startLocked = true;
+COMPOSITOR.process.once('locker', { command: ['hyprlock'] });
+```
+
+- Set it at the top level of the config. It is read once, when the config first
+  loads; a hot reload never locks a running session.
+- Until the locker connects, the screen stays black.
+- A config that fails to load starts unlocked, since its locker would not start
+  either.
+- If the locker never shows up, `Ctrl+Alt+F<n>` still switches to another VT
+  while locked.
+- Only one client can hold the lock. Another client that asks to lock is
+  refused, and so cannot unlock it. If the locker dies, the session stays
+  locked until a new locker takes over.
+- A Rust config does the same with `ConfigBuilder::start_locked(true)`.
+
+## Knowing which client asked over IPC
+
+A handler registered with `ipc.handle` (from `createIpcServer()` in
+`shoji_wm/ipc`) gets the calling client as its second argument. `client.id`
+names the connection for as long as the server runs: no later connection
+reuses it, so the config can hold what one client asked for, and
+`ipc.onDisconnect` says when that client is gone, closed by its process or
+lost, after the handlers of its last requests have run:
+
+```ts
+import { createIpcServer } from 'shoji_wm/ipc';
+
+const ipc = createIpcServer();
+const holders = new Set<number>();
+ipc.handle('grab-chords', (_params, client) => {
+  holders.add(client.id);
+});
+ipc.onDisconnect((client) => {
+  holders.delete(client.id);
+});
+```
+
+`onDisconnect` returns a function that removes the listener, and is not called
+for the connections `ipc.close()` ends. A handler that never settles holds the
+call back for good, so a handler that waits for something should resolve or
+reject once that can no longer come. In a Rust config the same is
+`IpcServer::handle_from(method, |client, params| ...)` with a `ClientId`, and
+`IpcServer::on_disconnect(|client| ...)`.
 
 ## Environment variables
 

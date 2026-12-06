@@ -129,7 +129,8 @@ const BAR_BLUR = compileLayerEffect({
 
 どちらもシグナルなので、値が変わると判定がやり直されます（マップ後に `app_id`
 を設定するブラウザでも正しいエフェクトになります）。使っているアプリの値を調べるには、
-一度ログに出して `~/shoji_wm/logs/latest.log` を見てください。
+一度ログに出して `$XDG_STATE_HOME/shoji_wm/logs/latest.log` を見てください。
+既定では `~/.local/state/shoji_wm/logs/latest.log`、`SHOJI_LOG_DIR` が設定されている場合はそのディレクトリ内です。
 
 ```ts
 COMPOSITOR.effect.layer = (layer) => {
@@ -185,9 +186,9 @@ COMPOSITOR.window.composition = (window) => {
 };
 ```
 
-デフォルト設定は kitty と ghostty に対してまさにこれを行っています
-（`packages/config/src/index.tsx` の `TERMINALS` を検索）。ただし単純なブラーではなく、
-次に説明する liquid glass シェーダーを使っています。
+[以前のデフォルト設定の Rust 版](./languages.md#以前のデフォルト設定の-rust-版)は、kitty と ghostty に対して
+まさにこれを行っています（`src/shojiwm_rs/examples/default_config/main.rs` の `TERMINALS` を検索）。
+ただし単純なブラーではなく、次に説明する liquid glass シェーダーを使っています。
 
 :::note アプリ側を半透明にする必要があります
 ブラーはクライアントの**背後**に描かれるので、クライアント自身のピクセルが透明な
@@ -198,7 +199,7 @@ COMPOSITOR.window.composition = (window) => {
 
 ### liquid glass を強くする
 
-デフォルト設定の liquid glass ステージは、背景をわずかにしか曲げません。見た目は
+その liquid glass ステージは、背景をわずかにしか曲げません。見た目は
 uniform で調整できます。
 
 | uniform | 効果 |
@@ -213,8 +214,8 @@ uniform で調整できます。
 shaderStage(loadShader('./src/effect/liquid-glass.frag'), {
   uniforms: {
     glass_radius_px: -1.0,
-    distortion_depth: 0.35,    // デフォルト設定: 0.2
-    distortion_strength: 0.4,  // デフォルト設定: 0.15
+    distortion_depth: 0.35,    // Rust 版: 0.2
+    distortion_strength: 0.4,  // Rust 版: 0.15
     chromatic_shift_px: 4.0,
     glass_tint: 0.85,
   },
@@ -291,6 +292,12 @@ TTY バックエンドでは、full のウィンドウソースはルートサ�
 サーバーサイドデコレーションを含みます。full ソースの置き換えはその画像全体に適用され、
 サブサーフェスがその上に二重に描かれることはありません。ポップアップは引き続き独立して
 合成されます。root-surface ソースは従来どおりサブサーフェスを含みません。
+
+ウィンドウの `behind` と `behindRootSurface` スロットでは、入力が `backdropSource()` だけの
+エフェクトは、描画時点でウィンドウの下にあるもの（`outsets` を含む）を読みます。そのため
+半透明のウィンドウの下には、ウィンドウ自身の二重描画ではなく、ぼかしや色付けをした背景が
+見えます。`inFront` と `replace` では、`backdropSource()` は従来どおり `windowSource()` と
+同じくウィンドウ自身を読みます。
 
 ### サブサーフェス
 

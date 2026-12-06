@@ -18,12 +18,12 @@ use iced::widget::{
 };
 use iced::window;
 use iced::{Element, Length, Subscription, Task};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 
 use crate::i18n;
-use crate::sources::{SourceInfo, SourceKind, ThumbnailUpdate};
+use crate::sources::{SourceInfo, SourceKind, SourceUpdate};
 
 #[derive(Debug, Clone)]
 pub enum PickResult {
@@ -31,10 +31,13 @@ pub enum PickResult {
     Cancelled,
 }
 
+#[derive(Debug)]
 pub struct PickRequest {
     pub session_key: String,
     pub sources: Vec<SourceInfo>,
     pub responder: oneshot::Sender<PickResult>,
+    pub cancelled: watch::Receiver<bool>,
+    pub prefer_windows: bool,
 }
 
 /// Handle the D-Bus side uses to request a pick. Cheap to clone.
@@ -49,7 +52,13 @@ pub struct PickerHandle {
 }
 
 impl PickerHandle {
-    pub async fn pick(&self, session_key: String, sources: Vec<SourceInfo>) -> PickResult {
+    pub async fn pick(
+        &self,
+        session_key: String,
+        sources: Vec<SourceInfo>,
+        cancelled: watch::Receiver<bool>,
+        prefer_windows: bool,
+    ) -> PickResult {
         struct CancelOnDrop(PickerHandle, String);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -58,32 +67,35 @@ impl PickerHandle {
         }
         let _guard = CancelOnDrop(self.clone(), session_key.clone());
         let (responder, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(PickerCommand::Pick(PickRequest {
-                session_key,
-                sources,
-                responder,
-            }))
-            .is_err()
-        {
+        let request = PickRequest {
+            session_key,
+            sources,
+            responder,
+            cancelled,
+            prefer_windows,
+        };
+        if self.tx.send(PickerCommand::Pick(request)).is_err() {
             tracing::error!("picker thread is gone");
             return PickResult::Cancelled;
         }
         rx.await.unwrap_or(PickResult::Cancelled)
+    }
+
+    pub fn cancel(&self, session_key: &str) {
+        let _ = self.tx.send(PickerCommand::Cancel(session_key.to_owned()));
     }
 }
 
 type ReceiverSlot = Mutex<Option<mpsc::UnboundedReceiver<PickerCommand>>>;
 static PICKER_RX: OnceLock<ReceiverSlot> = OnceLock::new();
 
-type ThumbnailRxSlot = Mutex<Option<mpsc::UnboundedReceiver<ThumbnailUpdate>>>;
+type ThumbnailRxSlot = Mutex<Option<mpsc::Receiver<SourceUpdate>>>;
 static THUMBNAIL_RX: OnceLock<ThumbnailRxSlot> = OnceLock::new();
 
-pub fn setup() -> (PickerHandle, mpsc::UnboundedSender<ThumbnailUpdate>) {
+pub fn setup() -> (PickerHandle, mpsc::Sender<SourceUpdate>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let _ = PICKER_RX.set(Mutex::new(Some(rx)));
-    let (thumb_tx, thumb_rx) = mpsc::unbounded_channel();
+    let (thumb_tx, thumb_rx) = mpsc::channel(2);
     let _ = THUMBNAIL_RX.set(Mutex::new(Some(thumb_rx)));
     (PickerHandle { tx }, thumb_tx)
 }
@@ -107,22 +119,24 @@ struct Active {
     responder: Option<oneshot::Sender<PickResult>>,
     tab: Tab,
     query: String,
-    selected: Option<usize>,
+    selected: Option<String>,
 }
 
 impl Active {
-    fn visible(&self, index: usize) -> bool {
-        self.sources.get(index).is_some_and(|source| {
-            self.tab.contains(source)
-                && source
-                    .label()
-                    .to_lowercase()
-                    .contains(&self.query.trim().to_lowercase())
-        })
+    fn visible(&self, source: &SourceInfo) -> bool {
+        self.tab.contains(source)
+            && source
+                .label()
+                .to_lowercase()
+                .contains(&self.query.trim().to_lowercase())
     }
 
-    fn selection(&self) -> Option<usize> {
-        self.selected.filter(|&index| self.visible(index))
+    fn selection(&self) -> Option<&str> {
+        let selected = self.selected.as_deref()?;
+        self.sources
+            .iter()
+            .find(|source| source.id() == selected && self.visible(source))
+            .map(SourceInfo::id)
     }
 }
 
@@ -134,14 +148,17 @@ enum Tab {
 }
 
 impl Tab {
-    fn initial(sources: &[SourceInfo]) -> Self {
-        if sources
+    fn initial(sources: &[SourceInfo], prefer_windows: bool) -> Self {
+        let has_outputs = sources
             .iter()
-            .any(|source| matches!(source.kind, SourceKind::Output(_)))
-        {
-            Self::FullScreen
-        } else {
+            .any(|source| matches!(source.kind, SourceKind::Output(_)));
+        let has_windows = sources
+            .iter()
+            .any(|source| matches!(source.kind, SourceKind::Toplevel(_)));
+        if prefer_windows || (!has_outputs && has_windows) {
             Self::Window
+        } else {
+            Self::FullScreen
         }
     }
 
@@ -158,18 +175,21 @@ enum Message {
     RequestArrived(RequestArrived),
     WindowOpened(window::Id),
     WindowClosed(window::Id),
-    SourceClicked(usize),
+    SourceClicked {
+        session_key: String,
+        source_id: String,
+    },
     Confirm,
     SearchChanged(String),
     KeyPressed(window::Id, iced::keyboard::key::Named),
-    Cancelled,
+    Cancelled(String),
     SessionCancelled(String),
     TabSelected(Tab),
-    ThumbnailUpdate(ThumbnailUpdate),
+    SourceUpdate(SourceUpdate),
 }
 
-/// `(picked sources, responder)` handed off to the picker's request handler.
-type PickHandoff = (String, Vec<SourceInfo>, oneshot::Sender<PickResult>);
+/// Request handed off to the picker's event loop.
+type PickHandoff = PickRequest;
 
 /// Boxed handoff for the responder so Message can stay `Clone`.
 #[derive(Debug, Clone)]
@@ -178,10 +198,10 @@ struct RequestArrived(std::sync::Arc<Mutex<Option<PickHandoff>>>);
 fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::RequestArrived(arrived) => {
-            let Some((session_key, sources, responder)) = arrived.0.lock().unwrap().take() else {
+            let Some(request) = arrived.0.lock().unwrap().take() else {
                 return Task::none();
             };
-            if responder.is_closed() {
+            if *request.cancelled.borrow() || request.responder.is_closed() {
                 return Task::none();
             }
             if let Some(mut prev) = state.active.take()
@@ -189,11 +209,12 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             {
                 let _ = r.send(PickResult::Cancelled);
             }
+            let tab = Tab::initial(&request.sources, request.prefer_windows);
             state.active = Some(Active {
-                session_key,
-                tab: Tab::initial(&sources),
-                sources,
-                responder: Some(responder),
+                session_key: request.session_key,
+                tab,
+                sources: request.sources,
+                responder: Some(request.responder),
                 query: String::new(),
                 selected: None,
             });
@@ -222,26 +243,42 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::SourceClicked(index) => {
+        Message::SourceClicked {
+            session_key,
+            source_id,
+        } => {
             if let Some(active) = state.active.as_mut()
-                && active.visible(index)
+                && active.session_key == session_key
+                && active
+                    .sources
+                    .iter()
+                    .any(|source| source.id() == source_id && active.visible(source))
             {
-                active.selected = Some(index);
+                active.selected = Some(source_id);
             }
             Task::none()
         }
         Message::Confirm => {
-            let Some(index) = state.active.as_ref().and_then(Active::selection) else {
+            let Some(selected_id) = state
+                .active
+                .as_ref()
+                .and_then(Active::selection)
+                .map(str::to_owned)
+            else {
                 return Task::none();
             };
             finish(state, |sources| {
-                sources.get(index).cloned().map(PickResult::Source)
+                sources
+                    .iter()
+                    .find(|src| src.id() == selected_id)
+                    .cloned()
+                    .map(PickResult::Source)
             })
         }
         Message::SearchChanged(query) => {
             if let Some(active) = state.active.as_mut() {
                 active.query = query;
-                active.selected = active.selection();
+                active.selected = active.selection().map(str::to_owned);
             }
             Task::none()
         }
@@ -250,40 +287,45 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             }
             match key {
-                iced::keyboard::key::Named::Escape => update(state, Message::Cancelled),
+                iced::keyboard::key::Named::Escape => {
+                    if let Some(session_key) =
+                        state.active.as_ref().map(|active| active.session_key.clone())
+                    {
+                        update(state, Message::Cancelled(session_key))
+                    } else {
+                        Task::none()
+                    }
+                }
                 iced::keyboard::key::Named::Enter => update(state, Message::Confirm),
                 _ => Task::none(),
             }
         }
-        Message::SessionCancelled(key) => {
+        Message::Cancelled(session_key) | Message::SessionCancelled(session_key) => {
             if state
                 .active
                 .as_ref()
-                .is_some_and(|active| active.session_key == key)
+                .is_some_and(|active| active.session_key == session_key)
             {
                 finish(state, |_| Some(PickResult::Cancelled))
             } else {
                 Task::none()
             }
         }
-        Message::Cancelled => finish(state, |_| Some(PickResult::Cancelled)),
         Message::TabSelected(tab) => {
             if let Some(active) = state.active.as_mut()
                 && active.sources.iter().any(|source| tab.contains(source))
             {
                 active.tab = tab;
-                active.selected = active.selection();
+                active.selected = active.selection().map(str::to_owned);
             }
             Task::none()
         }
-        Message::ThumbnailUpdate(update) => {
-            if let Some(active) = state.active.as_mut() {
-                for src in &mut active.sources {
-                    if src.id() == update.source_id {
-                        src.thumbnail = Some(update.handle.clone());
-                        break;
-                    }
-                }
+        Message::SourceUpdate(update) => {
+            if let Some(active) = state.active.as_mut()
+                && active.session_key == update.session_key
+            {
+                active.sources = update.sources;
+                active.selected = active.selection().map(str::to_owned);
             }
             Task::none()
         }
@@ -348,12 +390,12 @@ fn view_content(state: &State, wide: bool) -> Element<'_, Message> {
         .padding(10);
     let mut list = column![].spacing(12).width(Length::Fill);
     let mut shown_any = false;
-    for (index, source) in active.sources.iter().enumerate() {
-        if !active.visible(index) {
+    for source in &active.sources {
+        if !active.visible(source) {
             continue;
         }
         shown_any = true;
-        let selected = active.selection() == Some(index);
+        let selected = active.selection() == Some(source.id());
         // Compact rows at normal width; stack only when titles would be squeezed.
         let preview_width = if wide {
             Length::Fixed(180.0)
@@ -422,7 +464,10 @@ fn view_content(state: &State, wide: bool) -> Element<'_, Message> {
                 })
                 .width(Length::Fill)
                 .padding(12)
-                .on_press(Message::SourceClicked(index)),
+                .on_press(Message::SourceClicked {
+                    session_key: active.session_key.clone(),
+                    source_id: source.id().to_owned(),
+                }),
         );
     }
     if !shown_any {
@@ -437,7 +482,7 @@ fn view_content(state: &State, wide: bool) -> Element<'_, Message> {
         button(text(i18n::t("picker.cancel")))
             .style(button::secondary)
             .padding([10, 16])
-            .on_press(Message::Cancelled),
+            .on_press(Message::Cancelled(active.session_key.clone())),
         space::horizontal(),
         button(text(i18n::t("picker.share")))
             .padding([10, 16])
@@ -471,24 +516,21 @@ fn tab_button(label: String, selected: bool, kind: Tab) -> Element<'static, Mess
 }
 
 fn subscription(_state: &State) -> Subscription<Message> {
-    let request_stream =
-        Subscription::run(|| {
-            let rx = PICKER_RX
-                .get()
-                .expect("picker::setup() not called before run_on_main_thread")
-                .lock()
-                .unwrap()
-                .take()
-                .expect("picker subscription started twice");
-            UnboundedReceiverStream::new(rx).map(|command| match command {
-                PickerCommand::Pick(req) => {
-                    Message::RequestArrived(RequestArrived(std::sync::Arc::new(Mutex::new(Some(
-                        (req.session_key, req.sources, req.responder),
-                    )))))
-                }
-                PickerCommand::Cancel(key) => Message::SessionCancelled(key),
-            })
-        });
+    let request_stream = Subscription::run(|| {
+        let rx = PICKER_RX
+            .get()
+            .expect("picker::setup() not called before run_on_main_thread")
+            .lock()
+            .unwrap()
+            .take()
+            .expect("picker subscription started twice");
+        UnboundedReceiverStream::new(rx).map(|command| match command {
+            PickerCommand::Pick(request) => Message::RequestArrived(RequestArrived(
+                std::sync::Arc::new(Mutex::new(Some(request))),
+            )),
+            PickerCommand::Cancel(session_key) => Message::SessionCancelled(session_key),
+        })
+    });
 
     let thumbnail_stream = Subscription::run(|| {
         let rx = THUMBNAIL_RX
@@ -498,7 +540,7 @@ fn subscription(_state: &State) -> Subscription<Message> {
             .unwrap()
             .take()
             .expect("thumbnail subscription started twice");
-        UnboundedReceiverStream::new(rx).map(Message::ThumbnailUpdate)
+        ReceiverStream::new(rx).map(Message::SourceUpdate)
     });
 
     let close_events = window::close_events().map(Message::WindowClosed);
@@ -540,7 +582,9 @@ mod lifecycle_tests {
     async fn abandoning_pick_requests_ui_cleanup() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let picker = PickerHandle { tx };
-        let task = tokio::spawn(async move { picker.pick("request-a".into(), vec![]).await });
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let task =
+            tokio::spawn(async move { picker.pick("request-a".into(), vec![], cancel_rx, false).await });
         let Some(PickerCommand::Pick(request)) = rx.recv().await else {
             panic!("missing pick")
         };
@@ -593,6 +637,7 @@ mod usability_tests {
                 width: 1920,
                 height: 1080,
                 refresh_mhz: 60000,
+                position: (0, 0),
                 transform: wayland_client::protocol::wl_output::Transform::Normal,
             }),
             thumbnail: None,
@@ -601,24 +646,40 @@ mod usability_tests {
 
     fn request(state: &mut State, sources: Vec<SourceInfo>) -> oneshot::Receiver<PickResult> {
         let (tx, rx) = oneshot::channel();
+        let (_cancel_tx, cancelled) = watch::channel(false);
         let _ = update(
             state,
-            Message::RequestArrived(RequestArrived(std::sync::Arc::new(Mutex::new(Some((
-                "request".into(),
-                sources,
-                tx,
-            )))))),
+            Message::RequestArrived(RequestArrived(std::sync::Arc::new(Mutex::new(Some(
+                PickRequest {
+                    session_key: "request".into(),
+                    sources,
+                    responder: tx,
+                    cancelled,
+                    prefer_windows: false,
+                },
+            ))))),
         );
         rx
     }
 
+    fn click(source_id: &str) -> Message {
+        Message::SourceClicked {
+            session_key: "request".into(),
+            source_id: source_id.into(),
+        }
+    }
+
     #[test]
     fn initial_tab_uses_available_sources() {
-        assert_eq!(Tab::initial(&[window("Editor", "app")]), Tab::Window);
-        assert_eq!(Tab::initial(&[output()]), Tab::FullScreen);
+        assert_eq!(Tab::initial(&[window("Editor", "app")], false), Tab::Window);
+        assert_eq!(Tab::initial(&[output()], false), Tab::FullScreen);
         assert_eq!(
-            Tab::initial(&[window("Editor", "app"), output()]),
+            Tab::initial(&[window("Editor", "app"), output()], false),
             Tab::FullScreen
+        );
+        assert_eq!(
+            Tab::initial(&[window("Editor", "app"), output()], true),
+            Tab::Window
         );
     }
 
@@ -635,13 +696,15 @@ mod usability_tests {
         for query in [" 日本語 ", "DOCUMENT", "org.EDITOR"] {
             let _ = update(&mut state, Message::SearchChanged(query.into()));
             let active = state.active.as_ref().unwrap();
-            assert!(active.visible(0));
-            assert!(!active.visible(1));
+            assert!(active.visible(&active.sources[0]));
+            assert!(!active.visible(&active.sources[1]));
         }
         let _ = update(&mut state, Message::SearchChanged("not found".into()));
-        assert!(!state.active.as_ref().unwrap().visible(0));
+        let active = state.active.as_ref().unwrap();
+        assert!(!active.visible(&active.sources[0]));
         let _ = update(&mut state, Message::SearchChanged("".into()));
-        assert!(state.active.as_ref().unwrap().visible(1));
+        let active = state.active.as_ref().unwrap();
+        assert!(active.visible(&active.sources[1]));
     }
 
     #[test]
@@ -650,11 +713,11 @@ mod usability_tests {
         let mut rx = request(&mut state, vec![window("Editor", "app")]);
         let _ = update(&mut state, Message::Confirm);
         assert!(rx.try_recv().is_err());
-        let _ = update(&mut state, Message::SourceClicked(99));
+        let _ = update(&mut state, click("missing"));
         assert_eq!(state.active.as_ref().unwrap().selection(), None);
-        let _ = update(&mut state, Message::SourceClicked(0));
+        let _ = update(&mut state, click("Editor"));
         assert!(rx.try_recv().is_err());
-        assert_eq!(state.active.as_ref().unwrap().selection(), Some(0));
+        assert_eq!(state.active.as_ref().unwrap().selection(), Some("Editor"));
         let _ = update(&mut state, Message::Confirm);
         assert!(matches!(rx.try_recv(), Ok(PickResult::Source(source)) if source.id() == "Editor"));
         assert!(state.active.is_none());
@@ -664,12 +727,12 @@ mod usability_tests {
     fn hidden_selection_cannot_be_confirmed() {
         let mut state = State::default();
         let mut rx = request(&mut state, vec![output(), window("Editor", "app")]);
-        let _ = update(&mut state, Message::SourceClicked(0));
+        let _ = update(&mut state, click("DP-1"));
         let _ = update(&mut state, Message::TabSelected(Tab::Window));
         assert_eq!(state.active.as_ref().unwrap().selection(), None);
-        let _ = update(&mut state, Message::SourceClicked(0));
+        let _ = update(&mut state, click("DP-1"));
         assert_eq!(state.active.as_ref().unwrap().selection(), None);
-        let _ = update(&mut state, Message::SourceClicked(1));
+        let _ = update(&mut state, click("Editor"));
         let _ = update(&mut state, Message::SearchChanged("not found".into()));
         let _ = update(&mut state, Message::Confirm);
         assert_eq!(state.active.as_ref().unwrap().selection(), None);
@@ -679,11 +742,38 @@ mod usability_tests {
     }
 
     #[test]
+    fn source_update_preserves_selection_by_id_across_reordering() {
+        let mut state = State::default();
+        let _rx = request(
+            &mut state,
+            vec![window("First", "app"), window("Second", "app")],
+        );
+        let _ = update(&mut state, click("Second"));
+        assert_eq!(state.active.as_ref().unwrap().selection(), Some("Second"));
+        let _ = update(
+            &mut state,
+            Message::SourceUpdate(SourceUpdate {
+                session_key: "request".into(),
+                sources: vec![window("Second", "app"), window("Third", "app")],
+            }),
+        );
+        assert_eq!(state.active.as_ref().unwrap().selection(), Some("Second"));
+        let _ = update(
+            &mut state,
+            Message::SourceUpdate(SourceUpdate {
+                session_key: "request".into(),
+                sources: vec![window("Third", "app")],
+            }),
+        );
+        assert_eq!(state.active.as_ref().unwrap().selection(), None);
+    }
+
+    #[test]
     fn replacement_request_resets_search_selection_and_tab() {
         let mut state = State::default();
         let mut old_rx = request(&mut state, vec![window("Editor", "app")]);
         let _ = update(&mut state, Message::SearchChanged("Editor".into()));
-        let _ = update(&mut state, Message::SourceClicked(0));
+        let _ = update(&mut state, click("Editor"));
         let id = state.window_id;
         let mut new_rx = request(&mut state, vec![output()]);
         assert!(matches!(old_rx.try_recv(), Ok(PickResult::Cancelled)));
@@ -696,7 +786,7 @@ mod usability_tests {
         assert_eq!(state.active.as_ref().unwrap().tab, Tab::FullScreen);
         let _ = update(&mut state, Message::Confirm);
         assert!(new_rx.try_recv().is_err());
-        let _ = update(&mut state, Message::Cancelled);
+        let _ = update(&mut state, Message::Cancelled("request".into()));
         assert!(matches!(new_rx.try_recv(), Ok(PickResult::Cancelled)));
     }
 
@@ -705,7 +795,7 @@ mod usability_tests {
         for sources in [vec![], vec![window("Editor", "app")]] {
             let mut state = State::default();
             let mut rx = request(&mut state, sources);
-            let _ = update(&mut state, Message::SourceClicked(0));
+            let _ = update(&mut state, click("Editor"));
             let id = state.window_id.unwrap();
             let _ = update(
                 &mut state,
@@ -734,7 +824,7 @@ mod usability_tests {
             Message::KeyPressed(current, iced::keyboard::key::Named::Enter),
         );
         assert!(rx.try_recv().is_err());
-        let _ = update(&mut state, Message::SourceClicked(0));
+        let _ = update(&mut state, click("Editor"));
         let _ = update(
             &mut state,
             Message::KeyPressed(stale, iced::keyboard::key::Named::Enter),
@@ -767,6 +857,7 @@ pub fn run_demo() -> iced::Result {
             width: 1920,
             height: 1080,
             refresh_mhz: 60000,
+            position: (0, 0),
             transform: wayland_client::protocol::wl_output::Transform::Normal,
         }),
         thumbnail: None,
@@ -834,7 +925,8 @@ pub fn run_demo() -> iced::Result {
                             } else {
                                 String::new()
                             },
-                            selected: (fixture == "selected").then_some(0),
+                            selected: (fixture == "selected")
+                                .then(|| sources[0].id().to_owned()),
                         }),
                         window_id: None,
                     },
@@ -918,4 +1010,67 @@ pub fn run_demo() -> iced::Result {
         }
     })
     .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window_source() -> SourceInfo {
+        SourceInfo {
+            kind: SourceKind::Toplevel(crate::sources::ToplevelInfo {
+                identifier: "window".into(),
+                app_id: "app".into(),
+                title: "Window".into(),
+            }),
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn window_request_opens_the_window_tab() {
+        let (responder, _response) = oneshot::channel();
+        let (_cancel, cancelled) = watch::channel(false);
+        let mut state = State {
+            active: None,
+            window_id: Some(window::Id::unique()),
+        };
+        let _ = update(
+            &mut state,
+            Message::RequestArrived(RequestArrived(std::sync::Arc::new(Mutex::new(Some(
+                PickRequest {
+                    session_key: "session".into(),
+                    sources: vec![window_source()],
+                    responder,
+                    cancelled,
+                    prefer_windows: true,
+                },
+            ))))),
+        );
+        assert_eq!(state.active.unwrap().tab, Tab::Window);
+    }
+
+    #[test]
+    fn closing_an_old_window_does_not_cancel_the_current_request() {
+        let (responder, mut response) = oneshot::channel();
+        let id = window::Id::unique();
+        let mut state = State {
+            active: Some(Active {
+                session_key: "current".into(),
+                sources: vec![window_source()],
+                responder: Some(responder),
+                tab: Tab::Window,
+                query: String::new(),
+                selected: None,
+            }),
+            window_id: Some(id),
+        };
+        let _ = update(&mut state, Message::WindowClosed(window::Id::unique()));
+        assert_eq!(state.window_id, Some(id));
+        assert!(state.active.is_some());
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
 }

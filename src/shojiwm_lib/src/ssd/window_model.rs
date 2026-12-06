@@ -52,6 +52,24 @@ pub struct WaylandWindowSnapshot {
     /// set one. A config's minimize animation can fly the window there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimized_geometry: Option<WindowPositionSnapshot>,
+    /// The window's `identifier` on `ext-foreign-toplevel-list-v1`, which
+    /// taskbars and capture clients (`ext-image-capture-source-v1`) key it
+    /// by; `None` until the window is mapped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreign_toplevel_id: Option<String>,
+    /// The tag the client gave the window with `xdg-toplevel-tag-v1`, such as
+    /// "main window" or "settings": untranslated and stable across restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// The process behind the window's client, from its socket credentials;
+    /// `None` when unknown. X11 windows through xwayland-satellite have none; on
+    /// the built-in Xwayland fallback it is the client-written `_NET_WM_PID`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    /// What the client says it shows, from `wp-content-type-v1`; `None` when it
+    /// said nothing or `none`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<WindowContentType>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -107,6 +125,21 @@ pub struct WindowDecorationPolicyContextSnapshot {
     pub client_preference: Option<WindowDecorationModeSnapshot>,
     pub can_negotiate: bool,
     pub reason: WindowDecorationPolicyReasonSnapshot,
+}
+
+/// The process behind a client that bound the legacy KDE decoration manager,
+/// before it has any window: the manager's default mode is decided per
+/// client, from this.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowDecorationClientSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    /// `/proc/<pid>/exe`, when readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    /// `/proc/<pid>/cmdline`, split into its arguments.
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -234,6 +267,23 @@ pub struct GestureSwipeEventSnapshot {
     pub velocity_y: f64,
     pub output_name: Option<String>,
     pub device: Option<crate::runtime_input::RuntimeInputDeviceSnapshot>,
+    pub timestamp: u64,
+}
+
+/// A touchpad pinch: `scale` is the fingers' spread relative to the start
+/// (1 at the start, above 1 spreading), `rotation` the change in angle since
+/// the last update in degrees, clockwise positive.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GesturePinchEventSnapshot {
+    pub phase: GestureSwipePhaseSnapshot,
+    pub fingers: u32,
+    pub scale: f64,
+    pub rotation: f64,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub position: Option<PointerMovePointSnapshot>,
+    pub output_name: Option<String>,
     pub timestamp: u64,
 }
 
@@ -401,16 +451,19 @@ pub enum ManagedWindowAnimationMode {
     Multiply,
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[derive(Default)]
 pub enum ManagedWindowAnimationEasingSnapshot {
     #[default]
     Linear,
-    CubicBezier { x1: f64, y1: f64, x2: f64, y2: f64 },
+    CubicBezier {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
 }
-
 
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -482,6 +535,10 @@ pub struct WaylandLayerSnapshot {
     pub margin: LayerMarginSnapshot,
     pub keyboard_interactivity: KeyboardInteractivitySnapshot,
     pub desired_size: LayerDesiredSizeSnapshot,
+    /// The process behind the layer surface's client, from its socket
+    /// credentials; `None` when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -560,10 +617,53 @@ pub struct WaylandOutputSnapshot {
     /// EDID advertises HDR (CTA-861 static metadata). Can
     /// be used to check display capabilities.
     pub hdr_supported: bool,
+    /// What the EDID's HDR static metadata says, luminances included. `None`
+    /// when `hdr_supported` is false.
+    pub hdr_capabilities: Option<HdrCapabilitiesSnapshot>,
+    /// The HDR10 signal the output is driven with right now. `None` while it
+    /// runs SDR, which includes an `hdr` config the display cannot honour.
+    pub hdr: Option<HdrStateSnapshot>,
     /// Link capability for HDMI connectors, so a config UI can tell which
     /// modes are actually reachable at a given bit depth. `None` for non-HDMI
     /// outputs and for sinks that publish no vendor block.
     pub hdmi: Option<HdmiLinkSnapshot>,
+}
+
+/// HDR capabilities from the EDID (CTA-861 HDR static metadata, DisplayID).
+/// Luminances are in cd/m² and absent when the display leaves them out, which
+/// many do.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdrCapabilitiesSnapshot {
+    /// Accepts SMPTE ST 2084 (PQ), which `hdr` needs.
+    pub pq: bool,
+    /// Accepts Hybrid Log-Gamma.
+    pub hlg: bool,
+    /// Desired peak luminance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_luminance: Option<f32>,
+    /// Desired peak frame-average luminance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_frame_average_luminance: Option<f32>,
+    /// Desired black level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_luminance: Option<f32>,
+    /// Suggested maximum for full-screen SDR content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sdr_luminance: Option<f32>,
+}
+
+/// The luminances an HDR10 output is driven with, in cd/m², after the config
+/// overrides and the backlight are applied.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdrStateSnapshot {
+    /// Peak luminance: the EDID's, `hdr.maxLuminance`, or 1000 when neither
+    /// gives one.
+    pub max_luminance: f32,
+    pub min_luminance: f32,
+    /// What SDR white (ordinary windows) is shown at.
+    pub sdr_luminance: f32,
 }
 
 /// What the HDMI sink says its link can carry.
@@ -766,6 +866,11 @@ pub struct ManagedWindowState {
     /// `backend::tty` (`should_tear`).
     #[serde(default)]
     pub allow_tearing: Option<bool>,
+    /// `<ManagedWindow confinePointer>`: while the window has keyboard focus, pointer motion
+    /// that starts over its client area stays there, whether or not the client asks for a
+    /// pointer confinement. Applied in `input` (`confine_pointer_window_area`).
+    #[serde(default)]
+    pub confine_pointer: bool,
     #[serde(default)]
     pub z_index: Option<i32>,
     #[serde(default)]
@@ -791,6 +896,7 @@ impl Default for ManagedWindowState {
             force_rect_size: false,
             tiled: false,
             allow_tearing: None,
+            confine_pointer: false,
             z_index: None,
             transform: WindowTransform::default(),
             surface_policy: None,
@@ -813,22 +919,18 @@ pub enum WaylandWindowAction {
     Fullscreen,
     Unfullscreen,
     Focus,
+    /// Take the keyboard from the window if it has it. No window has it
+    /// then, until one is focused.
+    Unfocus,
+    /// Focus the window because the user picked it. Unlike `Focus`, it is
+    /// not refused in favour of a window that opened later, and the window
+    /// counts as used.
+    FocusOnRequest,
     ScheduleAnimation,
     CancelAnimation,
 }
 
 impl ShojiWM {
-    /// Return the stable runtime ID for a mapped window without building a full snapshot.
-    pub fn window_runtime_id(&self, window: &Window) -> String {
-        if let Some(existing) = self.window_decorations.get(window) {
-            existing.snapshot.id.clone()
-        } else if window.toplevel().is_some() || window.x11_surface().is_some() {
-            runtime_id_for_window(window)
-        } else {
-            "unknown".into()
-        }
-    }
-
     /// Build a TypeScript-facing window snapshot for a mapped window.
     pub fn snapshot_window(&self, window: &Window) -> WaylandWindowSnapshot {
         let Some(toplevel) = window.toplevel() else {
@@ -936,12 +1038,20 @@ impl ShojiWM {
             interaction: DecorationInteractionSnapshot::default(),
             plasma: crate::protocols::plasma_shell::plasma_surface_snapshot(toplevel.wl_surface()),
             minimized_geometry: self.plasma_minimized_geometry(window),
+            foreign_toplevel_id: foreign_toplevel_id(window),
+            tag: toplevel_tag(toplevel.wl_surface()),
+            pid: toplevel
+                .wl_surface()
+                .client()
+                .and_then(|client| crate::state::client_pid(&client)),
+            content_type: window_content_type(toplevel.wl_surface()),
         }
     }
 
     fn snapshot_x11_window(&self, window: &Window) -> WaylandWindowSnapshot {
         let Some(x11) = window.x11_surface() else {
             return WaylandWindowSnapshot {
+                pid: None,
                 output_name: None,
                 id: "unknown".into(),
                 title: String::new(),
@@ -962,6 +1072,9 @@ impl ShojiWM {
                 interaction: DecorationInteractionSnapshot::default(),
                 plasma: None,
                 minimized_geometry: None,
+                foreign_toplevel_id: None,
+                tag: None,
+                content_type: None,
             };
         };
 
@@ -1039,6 +1152,10 @@ impl ShojiWM {
             interaction: DecorationInteractionSnapshot::default(),
             plasma: None,
             minimized_geometry: self.plasma_minimized_geometry(window),
+            foreign_toplevel_id: foreign_toplevel_id(window),
+            tag: None,
+            pid: x11.pid().and_then(|pid| i32::try_from(pid).ok()),
+            content_type: None,
         }
     }
 
@@ -1047,6 +1164,21 @@ impl ShojiWM {
             .elements()
             .map(|window| self.snapshot_window(window))
             .collect()
+    }
+
+    /// The id [`Self::snapshot_window`] gives `window`, without building
+    /// the rest of the snapshot.
+    pub fn window_runtime_id(&self, window: &Window) -> String {
+        self.window_decorations
+            .get(window)
+            .map(|decoration| decoration.snapshot.id.clone())
+            .unwrap_or_else(|| {
+                if window.toplevel().is_some() || window.x11_surface().is_some() {
+                    runtime_id_for_window(window)
+                } else {
+                    "unknown".into()
+                }
+            })
     }
 
     fn runtime_id_for_toplevel_surface(&self, surface: &WlSurface) -> Option<String> {
@@ -1111,6 +1243,10 @@ impl ShojiWM {
                 width: state.size.w,
                 height: state.size.h,
             },
+            pid: layer
+                .wl_surface()
+                .client()
+                .and_then(|client| crate::state::client_pid(&client)),
         }
     }
 
@@ -1252,6 +1388,13 @@ fn window_constraints_are_resizable(
     !(width_fixed || height_fixed)
 }
 
+fn foreign_toplevel_id(window: &Window) -> Option<String> {
+    window
+        .user_data()
+        .get::<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>()
+        .map(|handle| handle.identifier())
+}
+
 /// Stable runtime id for a toplevel window (Wayland or X11). Backed by
 /// `smithay::desktop::Window::id()`, a process-lifetime-unique counter, so
 /// unlike the wl_surface protocol id / X11 XID it can't be recycled onto an
@@ -1297,9 +1440,82 @@ fn anchor_to_edge_snapshot(anchor: WlrAnchor) -> Option<LayerEdgeSnapshot> {
     }
 }
 
+fn toplevel_tag(surface: &WlSurface) -> Option<String> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::xdg_toplevel_tag::XdgToplevelTagSurfaceData>()
+            .and_then(|data| data.tag())
+            .map(|tag| tag.to_string())
+    })
+}
+
+/// The `wp-content-type-v1` hint of a window, which a config can use to pick
+/// VRR or a scaling filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowContentType {
+    Photo,
+    Video,
+    Game,
+}
+
+pub(crate) fn window_content_type(surface: &WlSurface) -> Option<WindowContentType> {
+    use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type;
+    let content_type = with_states(surface, |states| {
+        *states
+            .cached_state
+            .get::<smithay::wayland::content_type::ContentTypeSurfaceCachedState>()
+            .current()
+            .content_type()
+    });
+    match content_type {
+        Type::Photo => Some(WindowContentType::Photo),
+        Type::Video => Some(WindowContentType::Video),
+        Type::Game => Some(WindowContentType::Game),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PointerHitTargetSnapshot, WaylandWindowAction};
+    use super::{PointerHitTargetSnapshot, WaylandWindowAction, WaylandWindowSnapshot};
+
+    #[test]
+    fn foreign_toplevel_id_is_sent_once_known() {
+        let mut snapshot = WaylandWindowSnapshot {
+            tag: None,
+            content_type: None,
+            id: "0x1".into(),
+            title: String::new(),
+            app_id: None,
+            position: Default::default(),
+            rect: Default::default(),
+            is_focused: false,
+            is_floating: true,
+            is_maximized: false,
+            is_fullscreen: false,
+            is_xwayland: false,
+            decoration: Default::default(),
+            size_constraints: Default::default(),
+            is_resizable: true,
+            is_transient: false,
+            parent_id: None,
+            icon: None,
+            interaction: Default::default(),
+            output_name: None,
+            plasma: None,
+            minimized_geometry: None,
+            foreign_toplevel_id: None,
+            pid: None,
+        };
+        let unmapped = serde_json::to_value(&snapshot).expect("serialize unmapped");
+        assert!(unmapped.get("foreignToplevelId").is_none());
+
+        snapshot.foreign_toplevel_id = Some("Zq3f8Kx0".into());
+        let mapped = serde_json::to_value(&snapshot).expect("serialize mapped");
+        assert_eq!(mapped["foreignToplevelId"], "Zq3f8Kx0");
+    }
 
     #[test]
     fn pointer_hit_targets_serialize_for_runtime_events() {
@@ -1335,6 +1551,10 @@ mod tests {
         let minimize =
             serde_json::to_string(&WaylandWindowAction::Minimize).expect("serialize minimize");
         let focus = serde_json::to_string(&WaylandWindowAction::Focus).expect("serialize focus");
+        let unfocus =
+            serde_json::to_string(&WaylandWindowAction::Unfocus).expect("serialize unfocus");
+        let focus_on_request = serde_json::to_string(&WaylandWindowAction::FocusOnRequest)
+            .expect("serialize focus on request");
         let schedule_animation = serde_json::to_string(&WaylandWindowAction::ScheduleAnimation)
             .expect("serialize schedule animation");
         let cancel_animation = serde_json::to_string(&WaylandWindowAction::CancelAnimation)
@@ -1346,6 +1566,8 @@ mod tests {
         assert_eq!(unmaximize, "\"unmaximize\"");
         assert_eq!(minimize, "\"minimize\"");
         assert_eq!(focus, "\"focus\"");
+        assert_eq!(unfocus, "\"unfocus\"");
+        assert_eq!(focus_on_request, "\"focusOnRequest\"");
         assert_eq!(schedule_animation, "\"scheduleAnimation\"");
         assert_eq!(cancel_animation, "\"cancelAnimation\"");
     }

@@ -60,13 +60,13 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-### The default config, in Rust
+### The previous default config, in Rust
 
-The whole default config — the hybrid floating/tiling window manager,
-keybindings, the bar IPC, effects and the titlebar — is ported to Rust as an
-example:
+The whole previous default config (before its Material 3 Expressive rewrite)
+— the hybrid floating/tiling window manager, keybindings, the bar IPC,
+effects and the titlebar — is ported to Rust as an example:
 
-| TypeScript (`packages/config/src/`) | Rust (`src/shojiwm_rs/examples/default_config/`) |
+| TypeScript (`packages/config/src/`, before the rewrite) | Rust (`src/shojiwm_rs/examples/default_config/`) |
 | --- | --- |
 | `index.tsx` | `main.rs` |
 | `window-manager.ts` | `window_manager.rs`, `workspace.rs` |
@@ -76,7 +76,7 @@ example:
 | `flip-3d.tsx` | `flip_3d.rs` |
 | `window-grid.tsx` | `window_grid.rs` |
 
-It reuses the shaders and icons of `packages/config`. Run it from a source
+Its shaders and icons are in `assets/` next to it. Run it from a source
 checkout (inside `nix develop`, or with the dependencies from
 [Installation](../getting-started/installation.md)):
 
@@ -140,7 +140,9 @@ fn setup() {
 | `createIpcServer()` | `shojiwm_rs::ipc::IpcServer` (same protocol) |
 | `COMPOSITOR.effect.background_effect = computed(..)` | `COMPOSITOR.effect.background_with(\|\| ..)` |
 | `COMPOSITOR.effect.overlay(output, { effect })` | `COMPOSITOR.effect.overlay(output, Overlay::new(effect))` (returns at once; `on_ready` / `on_closed` instead of awaiting) |
+| `COMPOSITOR.session.configureLockBackground({ windowIds, layerIds })` | `COMPOSITOR.session.configure_lock_background(LockBackground { window_ids, layer_ids })` |
 | `COMPOSITOR.rendering.framePacing = ..` | `COMPOSITOR.rendering.frame_pacing(..)` / `frame_pacing_with(\|output\| ..)` |
+| `COMPOSITOR.gpu.selectRender((gpus) => ..)` / `COMPOSITOR.gpu.list` / `onChange` | `COMPOSITOR.gpu.select_render(\|gpus\| ..)` / `COMPOSITOR.gpu.list()` (signal) |
 | `COMPOSITOR.rendering.composition = (output) => <DefaultComposition />` | `COMPOSITOR.rendering.composition(\|output\| OutputStack::default_stacking())` |
 | `<Layers>`, `<Windows>`, `<Scene3D>`, `<Plane>`, `renderTexture()` | `Layers::new`, `Windows::all` / `Windows::only`, `Scene3D::new`, `Plane::new`, `RenderTexture::new` |
 | `COMPOSITOR.input.grab({ onKey, ... })` | `COMPOSITOR.input.grab(InputGrabOptions::new().on_key(..))` |

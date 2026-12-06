@@ -1,5 +1,4 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DisplayModePreference {
     #[default]
     Auto,
@@ -9,7 +8,6 @@ pub enum DisplayModePreference {
         refresh_mhz: Option<i32>,
     },
 }
-
 
 #[derive(Debug, Clone, Default)]
 pub struct DisplayConfig {
@@ -42,6 +40,13 @@ pub struct RuntimeOutputConfig {
     /// Path of the monitor's ICC profile (`~/` allowed). Applied while the
     /// output runs SDR.
     pub icc: Option<String>,
+    /// Variable refresh rate (adaptive sync). Unset or `false` keeps it off.
+    #[serde(default)]
+    pub vrr: Option<bool>,
+    /// `false` composites every frame: no client buffer goes onto the primary
+    /// or an overlay plane. Unset or `true` allows it.
+    #[serde(default)]
+    pub direct_scanout: Option<bool>,
 }
 
 /// `hdr`: a plain switch, or the settings of an HDR output.
@@ -262,9 +267,11 @@ pub fn tty_output_names_match(candidate: &str, actual: &str) -> bool {
 
 fn normalize_tty_output_name(name: &str) -> &str {
     if let Some((prefix, rest)) = name.split_once('-')
-        && prefix.starts_with("card") && prefix[4..].chars().all(|ch| ch.is_ascii_digit()) {
-            return rest;
-        }
+        && prefix.starts_with("card")
+        && prefix[4..].chars().all(|ch| ch.is_ascii_digit())
+    {
+        return rest;
+    }
     name
 }
 
@@ -324,12 +331,10 @@ mod tests {
     /// Absent and `null` both mean "keep the detected layout".
     #[test]
     fn runtime_output_config_subpixel_absent_or_null_is_none() {
-        let absent: RuntimeOutputConfig =
-            serde_json::from_str(r#"{"mode":"extend"}"#).unwrap();
+        let absent: RuntimeOutputConfig = serde_json::from_str(r#"{"mode":"extend"}"#).unwrap();
         assert_eq!(absent.subpixel, None);
         let null: RuntimeOutputConfig =
-            serde_json::from_str(r#"{"mode":"mirror","source":"eDP-1","subpixel":null}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"mode":"mirror","source":"eDP-1","subpixel":null}"#).unwrap();
         assert_eq!(null.subpixel, None);
     }
 
@@ -341,13 +346,19 @@ mod tests {
             Subpixel::VerticalBgr,
         );
         assert_eq!(
-            resolve_output_subpixel(Some(RuntimeOutputSubpixel::HorizontalRgb), Subpixel::Unknown),
+            resolve_output_subpixel(
+                Some(RuntimeOutputSubpixel::HorizontalRgb),
+                Subpixel::Unknown
+            ),
             Subpixel::HorizontalRgb,
         );
         // An explicit "unknown" still overrides a kernel report the user
         // knows to be wrong.
         assert_eq!(
-            resolve_output_subpixel(Some(RuntimeOutputSubpixel::Unknown), Subpixel::HorizontalBgr),
+            resolve_output_subpixel(
+                Some(RuntimeOutputSubpixel::Unknown),
+                Subpixel::HorizontalBgr
+            ),
             Subpixel::Unknown,
         );
     }
@@ -418,6 +429,30 @@ mod tests {
         assert_eq!(icc("eDP-1"), None);
     }
 
+    #[test]
+    fn runtime_output_config_parses_vrr() {
+        let update: RuntimeDisplayConfigUpdate = serde_json::from_str(
+            r#"{"outputs":{"DP-1":{"vrr":true},"DP-2":{"vrr":false},"eDP-1":{}}}"#,
+        )
+        .expect("display config update should parse");
+        let vrr = |name: &str| update.outputs[name].as_ref().unwrap().vrr;
+        assert_eq!(vrr("DP-1"), Some(true));
+        assert_eq!(vrr("DP-2"), Some(false));
+        assert_eq!(vrr("eDP-1"), None);
+    }
+
+    #[test]
+    fn runtime_output_config_parses_direct_scanout() {
+        let update: RuntimeDisplayConfigUpdate = serde_json::from_str(
+            r#"{"outputs":{"DP-1":{"directScanout":false},"DP-2":{"directScanout":true},"eDP-1":{}}}"#,
+        )
+        .expect("display config update should parse");
+        let scanout = |name: &str| update.outputs[name].as_ref().unwrap().direct_scanout;
+        assert_eq!(scanout("DP-1"), Some(false));
+        assert_eq!(scanout("DP-2"), Some(true));
+        assert_eq!(scanout("eDP-1"), None);
+    }
+
     /// `hdr.sdrLuminance` takes cd/m² or the keyword that follows the backlight.
     #[test]
     fn runtime_output_config_parses_sdr_luminance() {
@@ -439,7 +474,9 @@ mod tests {
         };
         assert_eq!(
             sdr("eDP-1"),
-            Some(RuntimeSdrLuminance::Keyword(RuntimeSdrLuminanceKeyword::Backlight))
+            Some(RuntimeSdrLuminance::Keyword(
+                RuntimeSdrLuminanceKeyword::Backlight
+            ))
         );
         assert_eq!(sdr("DP-1"), Some(RuntimeSdrLuminance::Nits(300.0)));
     }

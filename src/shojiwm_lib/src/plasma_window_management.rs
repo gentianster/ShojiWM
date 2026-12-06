@@ -144,7 +144,9 @@ impl PlasmaWindowHandle {
     /// changes must be sent.
     fn has_resources(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        inner.resources.retain(|resource| resource.upgrade().is_ok());
+        inner
+            .resources
+            .retain(|resource| resource.upgrade().is_ok());
         !inner.resources.is_empty()
     }
 
@@ -301,8 +303,10 @@ fn send_changes(resources: &[OrgKdePlasmaWindow], old: &PlasmaWindowInfo, new: &
 
 pub struct PlasmaWindowManagementState {
     managers: Vec<OrgKdePlasmaWindowManagement>,
-    /// Live windows, oldest first. This is also the stacking order the
-    /// clients get: ShojiWM's real stacking lives in the TypeScript config.
+    /// Live windows in stacking order, bottom to top: the order windows are
+    /// drawn in (`ShojiWM::windows_top_to_bottom`, reversed). A window not
+    /// in the space yet stays on top. Clients get this as the stacking order.
+    /// Kept in that order only while a client is bound.
     handles: Vec<PlasmaWindowHandle>,
     next_internal_id: u32,
 }
@@ -351,7 +355,10 @@ impl PlasmaWindowManagementState {
         }
     }
 
-    fn find_handle(&self, matches: impl Fn(&PlasmaWindowHandle) -> bool) -> Option<PlasmaWindowHandle> {
+    fn find_handle(
+        &self,
+        matches: impl Fn(&PlasmaWindowHandle) -> bool,
+    ) -> Option<PlasmaWindowHandle> {
         self.handles
             .iter()
             .find(|handle| !handle.is_closed() && matches(handle))
@@ -373,8 +380,56 @@ impl ShojiWM {
         for manager in &state.managers {
             PlasmaWindowManagementState::announce(manager, &handle);
         }
-        state.windows_changed();
         window.user_data().insert_if_missing(|| handle);
+        // (a new window always changes the list, even where it stacks last)
+        if !self.restack_plasma_windows() {
+            self.plasma_window_management_state.windows_changed();
+        }
+    }
+
+    /// The handles in the order the windows are drawn in, bottom to top.
+    fn plasma_stacking_order(&self) -> Vec<PlasmaWindowHandle> {
+        // A window still in the space after its handle closed (an X11 window
+        // destroyed before it was unmapped) must not come back to the
+        // clients that were told it is gone.
+        let mut order: Vec<PlasmaWindowHandle> = self
+            .windows_top_to_bottom()
+            .into_iter()
+            .rev()
+            .filter_map(|window| window.user_data().get::<PlasmaWindowHandle>().cloned())
+            .filter(|handle| !handle.is_closed())
+            .collect();
+        for handle in &self.plasma_window_management_state.handles {
+            if !order.iter().any(|candidate| candidate.same_as(handle)) {
+                order.push(handle.clone());
+            }
+        }
+        order
+    }
+
+    /// Put the handles in the order the windows are drawn in, and tell the
+    /// clients when that changed (focus raises a window; the config's
+    /// z-index moves one). True: it changed and the clients were told.
+    ///
+    /// Nothing to do while no client is bound: this runs after every
+    /// refresh, and a client that binds gets the order then.
+    fn restack_plasma_windows(&mut self) -> bool {
+        if self.plasma_window_management_state.managers.is_empty() {
+            return false;
+        }
+        let order = self.plasma_stacking_order();
+        let state = &mut self.plasma_window_management_state;
+        let same = order.len() == state.handles.len()
+            && order
+                .iter()
+                .zip(&state.handles)
+                .all(|(new, old)| new.same_as(old));
+        if same {
+            return false;
+        }
+        state.handles = order;
+        state.windows_changed();
+        true
     }
 
     /// Send the window's current title, state and geometry to the clients
@@ -389,8 +444,8 @@ impl ShojiWM {
         handle.update(self.plasma_window_info(window));
     }
 
-    /// [`Self::sync_plasma_window`] for every window: focus, minimize and
-    /// geometry changes land here.
+    /// [`Self::sync_plasma_window`] for every window: focus, minimize,
+    /// geometry and stacking changes land here.
     pub fn sync_plasma_window_states(&mut self) {
         if self.plasma_window_management_state.handles.is_empty() {
             return;
@@ -399,6 +454,7 @@ impl ShojiWM {
         for window in windows {
             self.sync_plasma_window(&window);
         }
+        self.restack_plasma_windows();
     }
 
     /// Send `unmapped` and forget the window.
@@ -409,7 +465,9 @@ impl ShojiWM {
         handle.close();
         let state = &mut self.plasma_window_management_state;
         let count = state.handles.len();
-        state.handles.retain(|candidate| !candidate.same_as(&handle));
+        state
+            .handles
+            .retain(|candidate| !candidate.same_as(&handle));
         if state.handles.len() != count {
             state.windows_changed();
         }
@@ -437,7 +495,11 @@ impl ShojiWM {
         // own windows (and every window, until the config sends desktops)
         // are on all of them.
         let desktops = &self.plasma_virtual_desktop_state;
-        let desktop = if shell_window { None } else { desktops.desktop_of(&snapshot.id) };
+        let desktop = if shell_window {
+            None
+        } else {
+            desktops.desktop_of(&snapshot.id)
+        };
         // An idle window is minimized, or on another workspace. On the
         // active desktop (or with no desktops) idle means minimized; on
         // another desktop only the config knows.
@@ -450,13 +512,21 @@ impl ShojiWM {
             _ => idle,
         };
 
-        let mut flags = if desktop.is_some() { 0 } else { flag::ON_ALL_DESKTOPS };
+        let mut flags = if desktop.is_some() {
+            0
+        } else {
+            flag::ON_ALL_DESKTOPS
+        };
         let mut set = |bit: u32, on: bool| {
             if on {
                 flags |= bit;
             }
         };
-        set(flag::ACTIVE, snapshot.is_focused);
+        // Not on minimized windows: when a minimize leaves nothing else to
+        // take the keyboard, the snapshot keeps `is_focused` on the minimized
+        // window, and a taskbar toggling on `active` would never restore it.
+        // `states_for_snapshot` applies the same correction for wlr clients.
+        set(flag::ACTIVE, snapshot.is_focused && !minimized);
         set(flag::MINIMIZED, minimized);
         set(flag::MAXIMIZED, snapshot.is_maximized);
         set(flag::FULLSCREEN, snapshot.is_fullscreen);
@@ -596,6 +666,10 @@ impl GlobalDispatch<OrgKdePlasmaWindowManagement, ()> for ShojiWM {
         let manager = data_init.init(resource, ());
         // ShojiWM has no "show desktop" mode.
         manager.show_desktop_changed(0);
+        if state.plasma_window_management_state.managers.is_empty() {
+            // Nobody kept the order while no client was bound.
+            state.plasma_window_management_state.handles = state.plasma_stacking_order();
+        }
         let state = &mut state.plasma_window_management_state;
         for handle in &state.handles {
             PlasmaWindowManagementState::announce(&manager, handle);
@@ -617,13 +691,19 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for ShojiWM {
     ) {
         use org_kde_plasma_window_management::Request;
         match request {
-            Request::GetWindow { id, internal_window_id } => {
+            Request::GetWindow {
+                id,
+                internal_window_id,
+            } => {
                 let handle = state
                     .plasma_window_management_state
                     .find_handle(|handle| handle.internal_id() == internal_window_id);
                 state.init_plasma_window(id, handle, data_init);
             }
-            Request::GetWindowByUuid { id, internal_window_uuid } => {
+            Request::GetWindowByUuid {
+                id,
+                internal_window_uuid,
+            } => {
                 let handle = state
                     .plasma_window_management_state
                     .find_handle(|handle| handle.uuid() == internal_window_uuid);
@@ -720,7 +800,10 @@ impl Dispatch<OrgKdePlasmaWindow, PlasmaWindowHandle> for ShojiWM {
             return;
         };
         match request {
-            Request::SetState { flags, state: wanted } => {
+            Request::SetState {
+                flags,
+                state: wanted,
+            } => {
                 state.plasma_window_set_state(&window, flags, wanted);
             }
             Request::Close => state.close_window_from_taskbar(&window),
@@ -728,7 +811,13 @@ impl Dispatch<OrgKdePlasmaWindow, PlasmaWindowHandle> for ShojiWM {
             // an empty icon and falls back to the app's .desktop icon.
             Request::GetIcon { fd } => drop(fd),
             // The taskbar entry (`window.minimizedGeometry` in the config).
-            Request::SetMinimizedGeometry { panel, x, y, width, height } => {
+            Request::SetMinimizedGeometry {
+                panel,
+                x,
+                y,
+                width,
+                height,
+            } => {
                 let rect = (x as i32, y as i32, width as i32, height as i32);
                 if handle.set_minimized_geometry(&panel, Some(rect)) {
                     state.plasma_minimized_geometry_changed(&window);

@@ -39,13 +39,23 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
 };
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+};
 
 const MAX_THUMBNAIL_DIM: u32 = 320;
+
+pub mod source_types {
+    pub const MONITOR: u32 = 1;
+    pub const WINDOW: u32 = 2;
+}
 
 #[derive(Debug, Clone)]
 pub struct OutputInfo {
     pub name: String,
     pub description: String,
+    pub position: (i32, i32),
     /// Current mode dimensions in hardware (untransformed) orientation, as
     /// sent by `wl_output.mode`.
     pub width: i32,
@@ -124,10 +134,12 @@ impl SourceInfo {
     pub fn detail(&self) -> String {
         match &self.kind {
             SourceKind::Output(o) => format!(
-                "{}×{} @ {:.2}Hz",
+                "{}×{} @ {:.2}Hz · ({}, {})",
                 o.width,
                 o.height,
-                o.refresh_mhz as f64 / 1000.0
+                o.refresh_mhz as f64 / 1000.0,
+                o.position.0,
+                o.position.1,
             ),
             SourceKind::Toplevel(t) => {
                 if t.identifier.is_empty() {
@@ -144,8 +156,10 @@ impl SourceInfo {
 // ---------------------------------------------------------------------------
 
 struct DiscoveredOutput {
+    global_name: u32,
     proxy: wl_output::WlOutput,
     info: OutputInfo,
+    pending: OutputInfo,
 }
 
 struct DiscoveredToplevel {
@@ -156,7 +170,6 @@ struct DiscoveredToplevel {
 #[derive(Default)]
 struct DiscoveryState {
     outputs: Vec<DiscoveredOutput>,
-    output_pending: Vec<OutputInfo>,
     toplevels: Vec<DiscoveredToplevel>,
     toplevel_index: std::collections::HashMap<u32, usize>,
 
@@ -164,6 +177,21 @@ struct DiscoveryState {
     capture_manager: Option<ExtImageCopyCaptureManagerV1>,
     output_source_manager: Option<ExtOutputImageCaptureSourceManagerV1>,
     toplevel_source_manager: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+
+    /// Per wlr-foreign-toplevel handle: whether it is activated and the
+    /// outputs it is on. ext-foreign-toplevel-list carries neither.
+    wlr_toplevels: Vec<(ZwlrForeignToplevelHandleV1, bool, Vec<wl_output::WlOutput>)>,
+    focused_output: Option<wl_output::WlOutput>,
+}
+
+impl DiscoveryState {
+    fn refresh_focused_output(&mut self) {
+        self.focused_output = self
+            .wlr_toplevels
+            .iter()
+            .find(|(_, activated, _)| *activated)
+            .and_then(|(_, _, outputs)| outputs.first().cloned());
+    }
 }
 
 struct AppData {
@@ -194,6 +222,18 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppData {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event {
+            _app.state.lock().unwrap().outputs.retain(|output| {
+                if output.global_name != name {
+                    return true;
+                }
+                if output.proxy.version() >= 3 {
+                    output.proxy.release();
+                }
+                false
+            });
+            return;
+        }
         let wl_registry::Event::Global {
             name,
             interface,
@@ -204,7 +244,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppData {
         };
         match interface.as_str() {
             "wl_output" => {
-                registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                let proxy =
+                    registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                let info = OutputInfo {
+                    name: String::new(),
+                    description: String::new(),
+                    position: (0, 0),
+                    width: 0,
+                    height: 0,
+                    refresh_mhz: 0,
+                    transform: wl_output::Transform::Normal,
+                };
+                _app.state.lock().unwrap().outputs.push(DiscoveredOutput {
+                    global_name: name,
+                    proxy,
+                    pending: info.clone(),
+                    info,
+                });
             }
             "wl_shm" => {
                 let shm = registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ());
@@ -212,6 +268,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppData {
             }
             "ext_foreign_toplevel_list_v1" => {
                 registry.bind::<ExtForeignToplevelListV1, _, _>(name, version.min(1), qh, ());
+            }
+            "zwlr_foreign_toplevel_manager_v1" => {
+                registry.bind::<ZwlrForeignToplevelManagerV1, _, _>(name, version.min(3), qh, ());
             }
             "ext_image_copy_capture_manager_v1" => {
                 let m = registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(
@@ -255,24 +314,25 @@ impl Dispatch<wl_output::WlOutput, ()> for AppData {
         _: &QueueHandle<Self>,
     ) {
         let mut state = app.state.lock().unwrap();
-        if state.output_pending.is_empty() {
-            state.output_pending.push(OutputInfo {
-                name: String::new(),
-                description: String::new(),
-                width: 0,
-                height: 0,
-                refresh_mhz: 0,
-                transform: wl_output::Transform::Normal,
-            });
-        }
-        let cur = state.output_pending.last_mut().unwrap();
+        let Some(entry) = state
+            .outputs
+            .iter_mut()
+            .find(|entry| &entry.proxy == output)
+        else {
+            return;
+        };
+        let cur = &mut entry.pending;
         match event {
             wl_output::Event::Name { name } => cur.name = name,
             wl_output::Event::Description { description } => cur.description = description,
             wl_output::Event::Geometry {
-                transform: WEnum::Value(transform),
-                ..
-            } => cur.transform = transform,
+                x, y, transform, ..
+            } => {
+                cur.position = (x, y);
+                if let WEnum::Value(transform) = transform {
+                    cur.transform = transform;
+                }
+            }
             wl_output::Event::Mode {
                 flags,
                 width,
@@ -288,11 +348,7 @@ impl Dispatch<wl_output::WlOutput, ()> for AppData {
                 cur.refresh_mhz = refresh;
             }
             wl_output::Event::Done => {
-                let info = state.output_pending.pop().unwrap();
-                state.outputs.push(DiscoveredOutput {
-                    proxy: output.clone(),
-                    info,
-                });
+                entry.info = entry.pending.clone();
             }
             _ => {}
         }
@@ -360,9 +416,66 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for AppData {
                         }
                     }
                 }
+                proxy.destroy();
             }
             _ => {}
         }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for AppData {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        _: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(AppData, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppData {
+    fn event(
+        app: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mut state = app.state.lock().unwrap();
+        let index = match state.wlr_toplevels.iter().position(|(h, _, _)| h == proxy) {
+            Some(index) => index,
+            None => {
+                state.wlr_toplevels.push((proxy.clone(), false, Vec::new()));
+                state.wlr_toplevels.len() - 1
+            }
+        };
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: states } => {
+                let activated = zwlr_foreign_toplevel_handle_v1::State::Activated as u32;
+                state.wlr_toplevels[index].1 = states.chunks_exact(4).any(|chunk| {
+                    u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == activated
+                });
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
+                state.wlr_toplevels[index].2.push(output);
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
+                state.wlr_toplevels[index].2.retain(|o| *o != output);
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                state.wlr_toplevels.remove(index);
+                proxy.destroy();
+            }
+            _ => {}
+        }
+        state.refresh_focused_output();
     }
 }
 
@@ -459,7 +572,15 @@ fn capture_output_thumbnail(
         output_mgr.create_source(output, qh, ()),
         ExtImageCaptureSourceV1::destroy,
     );
-    capture_via_source(event_queue, app, qh, &manager, &source)
+    capture_via_source(
+        event_queue,
+        app,
+        qh,
+        &manager,
+        &source,
+        THUMBNAIL_PATIENCE,
+        decode_thumbnail,
+    )
 }
 
 fn capture_toplevel_thumbnail(
@@ -479,18 +600,35 @@ fn capture_toplevel_thumbnail(
         toplevel_mgr.create_source(toplevel, qh, ()),
         ExtImageCaptureSourceV1::destroy,
     );
-    capture_via_source(event_queue, app, qh, &manager, &source)
+    capture_via_source(
+        event_queue,
+        app,
+        qh,
+        &manager,
+        &source,
+        THUMBNAIL_PATIENCE,
+        decode_thumbnail,
+    )
 }
 
-/// Run one capture cycle against a freshly-created `ExtImageCaptureSourceV1`.
-/// Returns the decoded thumbnail on success, `None` on any failure path.
-fn capture_via_source(
+/// How long a thumbnail capture may take before the picker moves on.
+const THUMBNAIL_PATIENCE: std::time::Duration = std::time::Duration::from_millis(100);
+/// The compositor completes a frame at the output's next render pass, which
+/// can be a few vblanks away while something animates.
+const CAPTURE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run one capture cycle against a freshly-created `ExtImageCaptureSourceV1`
+/// and hand the captured SHM bytes to `decode`. `None` on any failure path,
+/// including no frame within `patience`.
+fn capture_via_source<T>(
     event_queue: &mut EventQueue<AppData>,
     app: &mut AppData,
     qh: &QueueHandle<AppData>,
     manager: &ExtImageCopyCaptureManagerV1,
     source: &ExtImageCaptureSourceV1,
-) -> Option<image::Handle> {
+    patience: std::time::Duration,
+    decode: impl FnOnce(&[u8], u32, u32, wl_shm::Format) -> Option<T>,
+) -> Option<T> {
     // Reset per-capture state.
     {
         let mut c = app.capture.lock().unwrap();
@@ -539,7 +677,7 @@ fn capture_via_source(
     frame.capture();
 
     // Drain until ready/failed (or we give up).
-    let mut tries = 0;
+    let deadline = std::time::Instant::now() + patience;
     let outcome = loop {
         if event_queue.roundtrip(app).is_err() {
             break false;
@@ -551,23 +689,20 @@ fn capture_via_source(
         if c.frame_failed {
             break false;
         }
-        tries += 1;
-        if tries > 12 {
+        drop(c);
+        if std::time::Instant::now() >= deadline {
             break false;
         }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     };
 
     // Guards release the frame, buffer, mapping, session and source on every path.
     if outcome {
-        unsafe {
-            decode_buffer(
-                buffer.mapping.ptr,
-                buffer.mapping.size,
-                width,
-                height,
-                format,
-            )
-        }
+        // SAFETY: `buffer.mapping.ptr` maps `buffer.mapping.size` bytes of the
+        // memfd the compositor wrote into; `ready` means the write is complete.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buffer.mapping.ptr.as_ptr(), buffer.mapping.size) };
+        decode(bytes, width, height, format)
     } else {
         None
     }
@@ -637,8 +772,8 @@ impl ShmMapping {
 
 impl Drop for ShmMapping {
     fn drop(&mut self) {
-        unsafe {
-            let _ = rustix::mm::munmap(self.ptr.as_ptr().cast(), self.size);
+        if let Err(error) = unsafe { rustix::mm::munmap(self.ptr.as_ptr().cast(), self.size) } {
+            tracing::warn!(%error, "failed to unmap capture buffer");
         }
     }
 }
@@ -687,18 +822,26 @@ fn allocate_shm_buffer(
     Some(ShmBuffer { buffer, mapping })
 }
 
-/// Convert the BGRx / ARGB SHM buffer into an iced RGBA image, downscaled to
-/// at most `MAX_THUMBNAIL_DIM` on the longest edge to keep widget memory
-/// bounded.
-unsafe fn decode_buffer(
-    ptr: NonNull<u8>,
-    size: usize,
+/// Red, green and blue of the pixel at byte offset `i` of an SHM buffer.
+fn pixel_rgb(bytes: &[u8], i: usize, format: wl_shm::Format) -> (u8, u8, u8) {
+    match format {
+        wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
+            (bytes[i], bytes[i + 1], bytes[i + 2])
+        }
+        // Xrgb8888 / Argb8888, the formats preferred above, are B, G, R, X|A
+        // in memory.
+        _ => (bytes[i + 2], bytes[i + 1], bytes[i]),
+    }
+}
+
+/// Convert the SHM buffer into an iced RGBA image, downscaled to at most
+/// `MAX_THUMBNAIL_DIM` on the longest edge to keep widget memory bounded.
+fn decode_thumbnail(
+    bytes: &[u8],
     width: u32,
     height: u32,
     format: wl_shm::Format,
 ) -> Option<image::Handle> {
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), size) };
-
     // Compute downscale factor (integer nearest-neighbour).
     let longest = width.max(height);
     let factor = longest.div_ceil(MAX_THUMBNAIL_DIM).max(1);
@@ -715,16 +858,7 @@ unsafe fn decode_buffer(
             if i + 3 >= bytes.len() {
                 continue;
             }
-            // SHM byte order for Xrgb8888 / Argb8888 is B, G, R, X|A.
-            let (r, g, b) = match format {
-                wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => {
-                    (bytes[i + 2], bytes[i + 1], bytes[i])
-                }
-                wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
-                    (bytes[i], bytes[i + 1], bytes[i + 2])
-                }
-                _ => (bytes[i + 2], bytes[i + 1], bytes[i]),
-            };
+            let (r, g, b) = pixel_rgb(bytes, i, format);
             let o = ((y * dst_w + x) * 4) as usize;
             rgba[o] = r;
             rgba[o + 1] = g;
@@ -735,15 +869,149 @@ unsafe fn decode_buffer(
     Some(image::Handle::from_rgba(dst_w, dst_h, rgba))
 }
 
+/// A full-resolution capture, opaque RGBA rows top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+fn decode_full(bytes: &[u8], width: u32, height: u32, format: wl_shm::Format) -> Option<Capture> {
+    let pixels = width as usize * height as usize;
+    if bytes.len() < pixels * 4 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    for i in (0..pixels * 4).step_by(4) {
+        let (r, g, b) = pixel_rgb(bytes, i, format);
+        rgba.extend_from_slice(&[r, g, b, 0xff]);
+    }
+    Some(Capture {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Which outputs a one-shot capture takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// The output of the focused window, or the first output (by position)
+    /// when no window has focus.
+    Focused,
+    /// Every output, by position.
+    All,
+}
+
+/// Capture outputs at full resolution over a fresh connection, each with its
+/// name.
+pub fn capture_outputs(target: &OutputTarget) -> Result<Vec<(String, Capture)>, String> {
+    let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+    let mut event_queue: EventQueue<AppData> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut app = AppData {
+        state: Arc::new(Mutex::new(DiscoveryState::default())),
+        capture: Arc::new(Mutex::new(CaptureState::default())),
+    };
+    // Globals, then their initial events (output names, toplevel state).
+    for _ in 0..3 {
+        event_queue
+            .roundtrip(&mut app)
+            .map_err(|e| format!("wayland roundtrip: {e}"))?;
+    }
+    let (chosen, manager, output_mgr) = {
+        let s = app.state.lock().unwrap();
+        let outputs: Vec<(String, (i32, i32), wl_output::WlOutput)> = s
+            .outputs
+            .iter()
+            .filter(|o| !o.info.name.is_empty())
+            .map(|o| (o.info.name.clone(), o.info.position, o.proxy.clone()))
+            .collect();
+        let focused = s.focused_output.as_ref().and_then(|focused| {
+            outputs
+                .iter()
+                .find(|(_, _, proxy)| proxy == focused)
+                .map(|(name, _, _)| name.clone())
+        });
+        let listed: Vec<(String, (i32, i32))> = outputs
+            .iter()
+            .map(|(name, position, _)| (name.clone(), *position))
+            .collect();
+        let chosen: Vec<(String, wl_output::WlOutput)> =
+            choose_outputs(target, &listed, focused.as_deref())
+                .into_iter()
+                .filter_map(|name| {
+                    outputs
+                        .iter()
+                        .find(|(n, _, _)| *n == name)
+                        .map(|(_, _, proxy)| (name, proxy.clone()))
+                })
+                .collect();
+        (
+            chosen,
+            s.capture_manager
+                .clone()
+                .ok_or("compositor lacks ext_image_copy_capture_manager_v1")?,
+            s.output_source_manager
+                .clone()
+                .ok_or("compositor lacks ext_output_image_capture_source_manager_v1")?,
+        )
+    };
+    if chosen.is_empty() {
+        return Err("no output to capture".to_owned());
+    }
+    chosen
+        .into_iter()
+        .map(|(name, output)| {
+            let source = output_mgr.create_source(&output, &qh, ());
+            let capture = capture_via_source(
+                &mut event_queue,
+                &mut app,
+                &qh,
+                &manager,
+                &source,
+                CAPTURE_PATIENCE,
+                decode_full,
+            );
+            source.destroy();
+            capture
+                .map(|capture| (name.clone(), capture))
+                .ok_or_else(|| format!("capturing {name} failed"))
+        })
+        .collect()
+}
+
+/// The names of the outputs `target` means among `outputs` (name, position).
+fn choose_outputs(
+    target: &OutputTarget,
+    outputs: &[(String, (i32, i32))],
+    focused: Option<&str>,
+) -> Vec<String> {
+    let mut by_position = outputs.to_vec();
+    by_position.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+    let names = by_position.into_iter().map(|(name, _)| name);
+    match target {
+        OutputTarget::All => names.collect(),
+        OutputTarget::Focused => focused
+            .map(str::to_owned)
+            .into_iter()
+            .chain(names)
+            .take(1)
+            .collect(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Live refresh ("Lv.2")
 // ---------------------------------------------------------------------------
 
-/// A single thumbnail update pushed by the background thread.
+/// A current source list, including the latest available thumbnails.
 #[derive(Debug, Clone)]
-pub struct ThumbnailUpdate {
-    pub source_id: String,
-    pub handle: image::Handle,
+pub struct SourceUpdate {
+    pub session_key: String,
+    pub sources: Vec<SourceInfo>,
 }
 
 /// Handle to the background thumbnail-refresh thread. Drop it to stop.
@@ -769,7 +1037,7 @@ impl Drop for ThumbnailStream {
 /// Spawn a background thread that:
 ///   1. enumerates all sources + captures their first thumbnail,
 ///   2. sends the initial `Vec<SourceInfo>` through `init_tx`,
-///   3. then round-robins through the sources, pushing fresh thumbnails on
+///   3. then round-robins through the sources, pushing current source lists on
 ///      `updates_tx` until the returned `ThumbnailStream` is dropped.
 ///
 /// One wayland Connection lives on the thread for its whole lifetime —
@@ -777,8 +1045,10 @@ impl Drop for ThumbnailStream {
 /// `ext-image-copy-capture-v1` sessions are themselves not long-lived
 /// streaming primitives; they're billed per frame.
 pub fn start_thumbnail_stream(
+    session_key: String,
+    requested: u32,
     init_tx: tokio::sync::oneshot::Sender<Vec<SourceInfo>>,
-    updates_tx: tokio::sync::mpsc::UnboundedSender<ThumbnailUpdate>,
+    updates_tx: tokio::sync::mpsc::Sender<SourceUpdate>,
 ) -> ThumbnailStream {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_for_thread = stop.clone();
@@ -788,6 +1058,8 @@ pub fn start_thumbnail_stream(
         .name("portal-thumbnails".into())
         .spawn(move || {
             let result = run_stream(
+                session_key,
+                requested,
                 init_tx,
                 updates_tx,
                 stop_for_thread.clone(),
@@ -810,8 +1082,10 @@ pub fn start_thumbnail_stream(
 }
 
 fn run_stream(
+    session_key: String,
+    requested: u32,
     init_tx: tokio::sync::oneshot::Sender<Vec<SourceInfo>>,
-    updates_tx: tokio::sync::mpsc::UnboundedSender<ThumbnailUpdate>,
+    updates_tx: tokio::sync::mpsc::Sender<SourceUpdate>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     socket: Arc<Mutex<Option<UnixStream>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -838,58 +1112,72 @@ fn run_stream(
         event_queue.roundtrip(&mut app)?;
     }
 
-    // Snapshot the discovered proxies + identity strings up front. The
-    // refresh loop keys off the identity string ("source_id") so the picker
-    // can match incoming updates against its source list.
+    // Rebuild this list after dispatching events so open/close, title changes
+    // and output hotplug reach the picker while it is open.
     enum LiveSource {
         Output {
-            id: String,
             proxy: wl_output::WlOutput,
-            info: OutputInfo,
+            info: SourceInfo,
         },
         Toplevel {
-            id: String,
             proxy: ExtForeignToplevelHandleV1,
-            info: ToplevelInfo,
+            info: SourceInfo,
         },
     }
-    let live_sources: Vec<LiveSource> = {
+    impl LiveSource {
+        fn info(&self) -> &SourceInfo {
+            match self {
+                Self::Output { info, .. } | Self::Toplevel { info, .. } => info,
+            }
+        }
+    }
+    let discover = |thumbnails: &std::collections::HashMap<String, image::Handle>| {
         let s = state.lock().unwrap();
         let mut v: Vec<LiveSource> = Vec::new();
-        for o in &s.outputs {
-            v.push(LiveSource::Output {
-                id: o.info.name.clone(),
-                proxy: o.proxy.clone(),
-                info: o.info.clone(),
+        if requested & source_types::MONITOR != 0 {
+            let mut outputs: Vec<_> = s
+                .outputs
+                .iter()
+                .filter(|o| !o.info.name.is_empty() && o.info.width > 0 && o.info.height > 0)
+                .collect();
+            outputs.sort_by(|a, b| {
+                (a.info.position, &a.info.name).cmp(&(b.info.position, &b.info.name))
             });
+            for o in outputs {
+                v.push(LiveSource::Output {
+                    proxy: o.proxy.clone(),
+                    info: SourceInfo {
+                        kind: SourceKind::Output(o.info.clone()),
+                        thumbnail: thumbnails.get(&o.info.name).cloned(),
+                    },
+                });
+            }
         }
-        for t in &s.toplevels {
-            v.push(LiveSource::Toplevel {
-                id: t.info.identifier.clone(),
-                proxy: t.proxy.clone(),
-                info: t.info.clone(),
-            });
+        if requested & source_types::WINDOW != 0 {
+            for t in &s.toplevels {
+                if t.info.identifier.is_empty() {
+                    continue;
+                }
+                v.push(LiveSource::Toplevel {
+                    proxy: t.proxy.clone(),
+                    info: SourceInfo {
+                        kind: SourceKind::Toplevel(t.info.clone()),
+                        thumbnail: thumbnails.get(&t.info.identifier).cloned(),
+                    },
+                });
+            }
         }
         v
     };
 
-    // Send the source list immediately with thumbnails=None so the picker
-    // window opens without delay. Thumbnails flow in through `updates_tx`
-    // below, one source at a time — the picker fills them in as they arrive.
-    let initial: Vec<SourceInfo> = live_sources
+    let mut thumbnails = std::collections::HashMap::new();
+    let initial = discover(&thumbnails)
         .iter()
-        .map(|src| match src {
-            LiveSource::Output { info, .. } => SourceInfo {
-                kind: SourceKind::Output(info.clone()),
-                thumbnail: None,
-            },
-            LiveSource::Toplevel { info, .. } => SourceInfo {
-                kind: SourceKind::Toplevel(info.clone()),
-                thumbnail: None,
-            },
-        })
+        .map(|src| src.info().clone())
         .collect();
-    let _ = init_tx.send(initial);
+    if init_tx.send(initial).is_err() {
+        return Ok(());
+    }
 
     // Round-robin refresh. Short sleep between captures keeps CPU bounded
     // and avoids starving the compositor / cursor when many windows are
@@ -897,49 +1185,37 @@ fn run_stream(
     // — typical numbers: 1 source ~10fps, 5 sources ~2-3fps. Adjust if the
     // picker feels sluggish vs. too hot.
     let tick = std::time::Duration::from_millis(50);
-    let empty_idle = std::time::Duration::from_millis(200);
-    let mut live_sources = live_sources;
     let mut cursor = 0usize;
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-        if live_sources.is_empty() {
-            std::thread::sleep(empty_idle);
-            continue;
+        event_queue.roundtrip(&mut app)?;
+        let live_sources = discover(&thumbnails);
+        if !live_sources.is_empty() {
+            let src = &live_sources[cursor % live_sources.len()];
+            cursor = cursor.wrapping_add(1);
+            let handle = match src {
+                LiveSource::Output { proxy, .. } => {
+                    capture_output_thumbnail(&mut event_queue, &mut app, &qh, proxy)
+                }
+                LiveSource::Toplevel { proxy, .. } => {
+                    capture_toplevel_thumbnail(&mut event_queue, &mut app, &qh, proxy)
+                }
+            };
+            if let Some(handle) = handle {
+                thumbnails.insert(src.info().id().to_owned(), handle);
+            }
         }
-        let idx = cursor % live_sources.len();
-        cursor = cursor.wrapping_add(1);
-
-        // Skip dead proxies (window closed, output unplugged) — and prune
-        // them so we don't trip on them again. Touching a dead resource
-        // would cause the compositor to send us a protocol error, killing
-        // the whole stream.
-        let alive = match &live_sources[idx] {
-            LiveSource::Output { proxy, .. } => proxy.is_alive(),
-            LiveSource::Toplevel { proxy, .. } => proxy.is_alive(),
-        };
-        if !alive {
-            live_sources.remove(idx);
-            continue;
-        }
-
-        let (id, handle) = match &live_sources[idx] {
-            LiveSource::Output { id, proxy, .. } => (
-                id.clone(),
-                capture_output_thumbnail(&mut event_queue, &mut app, &qh, proxy),
-            ),
-            LiveSource::Toplevel { id, proxy, .. } => (
-                id.clone(),
-                capture_toplevel_thumbnail(&mut event_queue, &mut app, &qh, proxy),
-            ),
-        };
-        if let Some(handle) = handle
-            && updates_tx
-                .send(ThumbnailUpdate {
-                    source_id: id,
-                    handle,
-                })
-                .is_err()
-        {
-            break;
+        let sources: Vec<_> = discover(&thumbnails)
+            .iter()
+            .map(|src| src.info().clone())
+            .collect();
+        thumbnails.retain(|id, _| sources.iter().any(|src| src.id() == id));
+        match updates_tx.try_send(SourceUpdate {
+            session_key: session_key.clone(),
+            sources,
+        }) {
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+            // Keep only a bounded number of snapshots if the UI is busy.
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
         }
         std::thread::sleep(tick);
     }
@@ -1033,5 +1309,44 @@ mod lifecycle_tests {
         started_rx.recv().unwrap();
         drop(stream);
         assert!(stop.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outputs() -> Vec<(String, (i32, i32))> {
+        vec![("DP-2".into(), (1920, 0)), ("eDP-1".into(), (0, 0))]
+    }
+
+    #[test]
+    fn all_outputs_come_by_position() {
+        assert_eq!(
+            choose_outputs(&OutputTarget::All, &outputs(), Some("DP-2")),
+            ["eDP-1", "DP-2"]
+        );
+    }
+
+    #[test]
+    fn the_focused_output_falls_back_to_the_first_by_position() {
+        let focused = OutputTarget::Focused;
+        assert_eq!(choose_outputs(&focused, &outputs(), Some("DP-2")), ["DP-2"]);
+        assert_eq!(choose_outputs(&focused, &outputs(), None), ["eDP-1"]);
+        assert!(choose_outputs(&focused, &[], None).is_empty());
+    }
+
+    #[test]
+    fn full_captures_are_opaque_rgba() {
+        // One pixel each of red and blue, as B G R X in memory.
+        let xrgb = [0, 0, 255, 0, 255, 0, 0, 0];
+        let capture = decode_full(&xrgb, 2, 1, wl_shm::Format::Xrgb8888).unwrap();
+        assert_eq!(capture.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
+
+        let xbgr = [255, 0, 0, 0, 0, 0, 255, 0];
+        let capture = decode_full(&xbgr, 2, 1, wl_shm::Format::Xbgr8888).unwrap();
+        assert_eq!(capture.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
+
+        assert_eq!(decode_full(&xrgb, 2, 2, wl_shm::Format::Xrgb8888), None);
     }
 }

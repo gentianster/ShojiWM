@@ -22,7 +22,18 @@ export interface WaylandWindowSnapshot {
   readonly plasma?: PlasmaSurfaceState;
   /** The window's taskbar entry (global logical px), from KDE's `set_minimized_geometry`. / KDE の `set_minimized_geometry` によるタスクバー上の位置（グローバル論理 px）。 */
   readonly minimizedGeometry?: WindowPosition;
+  /** The window's `ext-foreign-toplevel-list-v1` identifier; absent until mapped. / `ext-foreign-toplevel-list-v1` での識別子。マップされるまでは省略。 */
+  readonly foreignToplevelId?: string;
+  /** The window's `xdg-toplevel-tag-v1` tag, if the client set one. / クライアントが `xdg-toplevel-tag-v1` で設定したタグ。 */
+  readonly tag?: string;
+  /** The process behind the window's client, from its socket credentials; absent when unknown. / クライアントのソケット資格情報から得たプロセス ID。不明なら省略。 */
+  readonly pid?: number;
+  /** What the client says it shows (`wp-content-type-v1`). / クライアントが示す内容の種類（`wp-content-type-v1`）。 */
+  readonly contentType?: WindowContentType;
 }
+
+/** `wp-content-type-v1` content kinds. / `wp-content-type-v1` の内容の種類。 */
+export type WindowContentType = "photo" | "video" | "game";
 
 /** The `role` of KDE's `org_kde_plasma_surface.set_role`. / KDE の `org_kde_plasma_surface.set_role` の役割。 */
 export type PlasmaSurfaceRole =
@@ -87,6 +98,22 @@ export type WindowDecorationResolver = (
   context: WindowDecorationContext,
 ) => WindowDecorationDecision;
 
+/**
+ * The process of a client that bound the legacy KDE decoration manager. It
+ * has no window yet, so there is no app id or title.
+ */
+export interface WindowDecorationClient {
+  readonly pid?: number;
+  /** `/proc/<pid>/exe`, e.g. `/usr/bin/thunar`, when readable. */
+  readonly executable?: string;
+  /** The command line, split into its arguments. */
+  readonly command: readonly string[];
+}
+
+export type KdeDefaultDecorationResolver = (
+  client: WindowDecorationClient,
+) => WindowDecorationMode;
+
 export interface CompositorWindowDecorationController {
   /**
    * Register the policy that selects CSD (`client`) or SSD (`server`). The
@@ -94,6 +121,20 @@ export interface CompositorWindowDecorationController {
    * changes and during config reload.
    */
   configure(resolver: WindowDecorationResolver): void;
+  /**
+   * Choose the default mode the legacy KDE decoration protocol announces to
+   * each client. GTK 3 applications (Thunar, ...) decide on their own title
+   * bar from this alone, once at startup, and ignore later per-window
+   * answers from `configure`; return `server` to have them leave the title
+   * bar to the compositor. Without a resolver the default is `client`.
+   *
+   * The resolver runs once per client, when it starts, so a change applies
+   * to applications started afterwards. Applications that draw their own
+   * title bar anyway (Firefox, GTK header bars) still ask for CSD, and
+   * `configure` should keep honoring that request: forcing `server` on
+   * them gives two title bars.
+   */
+  kdeDefaultMode(resolver: KdeDefaultDecorationResolver): void;
 }
 
 export type WaylandLayerKind = "background" | "bottom" | "top" | "overlay";
@@ -159,6 +200,8 @@ export interface WaylandLayerSnapshot {
   readonly keyboardInteractivity: WaylandLayerKeyboardInteractivity;
   /** Size the client asked for in its layer-shell `set_size` request. */
   readonly desiredSize: WaylandLayerDesiredSize;
+  /** The process behind the layer surface's client, from its socket credentials; absent when unknown. / クライアントのソケット資格情報から得たプロセス ID。不明なら省略。 */
+  readonly pid?: number;
 }
 
 /**
@@ -259,6 +302,44 @@ export interface WaylandWindow {
    * 行き先に使えます。
    */
   readonly minimizedGeometry: import("./signals").ReadonlySignal<WindowPosition | undefined>;
+  /**
+   * The window's `identifier` on `ext-foreign-toplevel-list-v1`, the key
+   * taskbars and screen capture clients (`ext-image-capture-source-v1`) know
+   * it by. `undefined` until the window is mapped.
+   * `ext-foreign-toplevel-list-v1` でのこのウィンドウの `identifier`。タスクバーや
+   * 画面キャプチャのクライアント（`ext-image-capture-source-v1`）はこれで
+   * ウィンドウを識別します。マップされるまでは `undefined`。
+   */
+  readonly foreignToplevelId: import("./signals").ReadonlySignal<string | undefined>;
+  /**
+   * The tag the client gave the window with `xdg-toplevel-tag-v1`, such as
+   * "main window" or "settings". Untranslated and stable across restarts, so
+   * window rules can tell a program's windows apart. `undefined` until set.
+   * クライアントが `xdg-toplevel-tag-v1` で設定したタグ（"main window"、
+   * "settings" など）。翻訳されず再起動後も変わらないので、ウィンドウルールで
+   * 同じプログラムのウィンドウを区別できます。設定されるまでは `undefined`。
+   */
+  readonly tag: import("./signals").ReadonlySignal<string | undefined>;
+  /**
+   * The process behind the window's client, from its socket credentials;
+   * `undefined` when unknown. X11 windows through xwayland-satellite have none;
+   * on the built-in Xwayland fallback it is the client-written `_NET_WM_PID`.
+   * It is the process that connected, not necessarily the one a config spawned.
+   * クライアントのソケット資格情報から得たプロセス ID。不明なら `undefined`。
+   * xwayland-satellite 経由の X11 ウィンドウには無く、内蔵 Xwayland への
+   * フォールバック時はクライアントが書き込む `_NET_WM_PID`。接続したプロセス
+   * であり、config が起動したプロセスと一致するとは限りません。
+   */
+  readonly pid: number | undefined;
+  /**
+   * What the client says the window shows, from `wp-content-type-v1`:
+   * `"photo"`, `"video"` or `"game"`, `undefined` when it said nothing. A
+   * config can turn VRR on for games or video, for example.
+   * クライアントが `wp-content-type-v1` で示すウィンドウの内容。`"photo"`、
+   * `"video"`、`"game"` のいずれかで、何も示していなければ `undefined`。
+   * ゲームや動画のときだけ VRR を有効にする、といった使い方ができます。
+   */
+  readonly contentType: import("./signals").ReadonlySignal<WindowContentType | undefined>;
   /** Window icon provided by the client or resolved from the desktop entry. / クライアントまたはデスクトップエントリから提供されるウィンドウアイコン。 */
   readonly icon: import("./signals").ReadonlySignal<WindowIcon | undefined>;
   /** Current pointer/drag interaction state for use in composition code. / 合成コードで使用するポインター・ドラッグの現在のインタラクション状態。 */
@@ -307,6 +388,33 @@ export interface WaylandWindow {
    * `COMPOSITOR.event.onFocus` リスナーに通知します。
    */
   focus(): void;
+  /**
+   * Take keyboard focus from this window if it has it, and close its open
+   * menus; no window has it then, until one is focused, also across a session
+   * lock. A layer surface holding the keyboard keeps it.
+   * このウィンドウがキーボードフォーカスを持っていれば外し、開いているメニューを
+   * 閉じます。その後は別のウィンドウにフォーカスするまで、セッションのロックを
+   * 挟んでも、どのウィンドウも持ちません。キーボードを持っているレイヤー
+   * サーフェスはそのまま持ち続けます。
+   */
+  unfocus(): void;
+  /**
+   * Like `focus()`, for a window the user picked, when the pick reaches the
+   * config outside an input event: over its socket, after a timer or an
+   * `await`. `focus()` from there is refused for a window that opened before
+   * the one that has the keyboard while the user has used neither; this is
+   * not, and the window counts as used, as a taskbar pick does. A key binding,
+   * a decoration click or an input grab runs inside the input event, where
+   * `focus()` is already the user's.
+   * `focus()` と同じですが、ユーザーが選んだウィンドウを、入力イベントの外
+   * （ソケット経由の要求、タイマー、`await` の後など）でフォーカスするときに使います。
+   * そこからの `focus()` は、どちらのウィンドウもまだ使われていない間、キーボードを
+   * 持つウィンドウより先に開いたウィンドウに対して拒否されますが、こちらは拒否されず、
+   * タスクバーでの選択と同じくそのウィンドウを使われたものとして扱います。
+   * キーバインド、装飾のクリック、入力グラブは入力イベントの中で動くので、そこでは
+   * `focus()` で足ります。
+   */
+  focusOnRequest(): void;
   /** Schedule a managed-window animation (position, size, etc.) via the SSD pipeline. / SSD パイプライン経由でマネージドウィンドウのアニメーション（位置・サイズ等）をスケジュールします。 */
   scheduleAnimation(options: ManagedWindowScheduleAnimationOptions): void;
   /** Cancel a running animation on this window. Pass a channel name to cancel only that channel. / 実行中のアニメーションをキャンセルします。チャンネル名を渡すとそのチャンネルのみキャンセルします。 */
@@ -360,6 +468,8 @@ export interface WaylandLayer {
   readonly keyboardInteractivity: import("./signals").ReadonlySignal<WaylandLayerKeyboardInteractivity>;
   /** Reactive size the client requested. / クライアントが要求したリアクティブなサイズ。 */
   readonly desiredSize: import("./signals").ReadonlySignal<WaylandLayerDesiredSize>;
+  /** The process behind the layer surface's client, from its socket credentials; `undefined` when unknown. / クライアントのソケット資格情報から得たプロセス ID。不明なら `undefined`。 */
+  readonly pid: number | undefined;
   /** Animation controller for this layer surface. / このレイヤーサーフェス用のアニメーションコントローラー。 */
   readonly animation: import("./animation").AnimationController;
 }
@@ -510,6 +620,8 @@ export interface ManagedWindowState {
    * to the client's `wp_tearing_control` hint. A concrete value overrides that hint.
    */
   allowTearing?: boolean;
+  /** See `ManagedWindowProps.confinePointer`. / `ManagedWindowProps.confinePointer` を参照。 */
+  confinePointer?: boolean;
   zIndex?: number;
   transform: WindowTransform;
   /**
@@ -1257,6 +1369,56 @@ export interface HdmiLinkInfo {
   maxBandwidthGbps?: number;
 }
 
+/**
+ * HDR capabilities from the EDID (CTA-861 HDR static metadata, DisplayID).
+ * Luminances are in cd/m² and absent when the display leaves them out, which
+ * many do.
+ * EDID（CTA-861 の HDR 静的メタデータ、DisplayID）が示す HDR の能力。輝度は
+ * cd/m² で、ディスプレイが示さない場合（よくあります）は存在しません。
+ */
+export interface HdrCapabilitiesInfo {
+  /**
+   * Accepts SMPTE ST 2084 (PQ), which the `hdr` config needs.
+   * SMPTE ST 2084（PQ）に対応しているか。`hdr` の設定にはこれが必要です。
+   */
+  pq: boolean;
+  /** Accepts Hybrid Log-Gamma. / HLG に対応しているか。 */
+  hlg: boolean;
+  /** Desired peak luminance. / 推奨される最大輝度。 */
+  maxLuminance?: number;
+  /** Desired peak frame-average luminance. / 推奨されるフレーム平均の最大輝度。 */
+  maxFrameAverageLuminance?: number;
+  /** Desired black level. / 推奨される最小輝度（黒レベル）。 */
+  minLuminance?: number;
+  /**
+   * Suggested maximum for full-screen SDR content.
+   * 全画面の SDR の内容に推奨される最大輝度。
+   */
+  maxSdrLuminance?: number;
+}
+
+/**
+ * The luminances an HDR10 output is driven with, in cd/m², after the config
+ * overrides and the backlight are applied.
+ * HDR10 の出力で実際に使っている輝度（cd/m²）。設定による上書きと
+ * バックライトを反映した値です。
+ */
+export interface HdrStateInfo {
+  /**
+   * Peak luminance: the EDID's, `hdr.maxLuminance`, or 1000 when neither gives
+   * one.
+   * 最大輝度。EDID の値か `hdr.maxLuminance`、どちらも無ければ 1000。
+   */
+  maxLuminance: number;
+  /** Black level. / 最小輝度（黒レベル）。 */
+  minLuminance: number;
+  /**
+   * What SDR white (ordinary windows) is shown at.
+   * SDR の白（通常のウィンドウ）を表示している明るさ。
+   */
+  sdrLuminance: number;
+}
+
 /** Panel power for `COMPOSITOR.output.setPower`. / `COMPOSITOR.output.setPower` で指定する電源状態。 */
 export type OutputPower = "on" | "off" | "toggle";
 
@@ -1271,6 +1433,32 @@ export interface OutputPowerOptions {
    * 再点灯します。キーを離す操作は数えないので、キーバインドからも使えます。既定は `false`。
    */
   wakeOnInput?: boolean;
+}
+
+/** Size of `COMPOSITOR.output.resize`. / `COMPOSITOR.output.resize` のサイズ。 */
+export interface HeadlessOutputSize {
+  /** Width in pixels. / 幅（ピクセル）。 */
+  width: number;
+  /** Height in pixels. / 高さ（ピクセル）。 */
+  height: number;
+}
+
+/** Options of `COMPOSITOR.output.create`. / `COMPOSITOR.output.create` のオプション。 */
+export interface HeadlessOutputOptions {
+  /**
+   * Output name. Defaults to `HEADLESS-<n>`, the lowest `n` free.
+   * 出力名。省略すると空いている最小の `n` で `HEADLESS-<n>` になります。
+   */
+  name?: string;
+  /** Width in pixels. / 幅（ピクセル）。 */
+  width: number;
+  /** Height in pixels. / 高さ（ピクセル）。 */
+  height: number;
+  /**
+   * The scale it starts with; the display configuration can change it.
+   * 初期スケール。ディスプレイ設定で変更できます。
+   */
+  scale?: number;
 }
 
 export type OutputResolutionPreference =
@@ -1376,6 +1564,35 @@ export interface OutputExtendConfigEntry {
    * 有効で、HDR の出力では無視されます。
    */
   icc?: string;
+  /**
+   * Variable refresh rate (adaptive sync, FreeSync, G-Sync Compatible): the
+   * panel waits for each frame instead of refreshing at a fixed rate. Only
+   * outputs whose connector reports `vrr_capable` take it; switching it may
+   * cost a modeset. Default `false`. A config can turn it on and off at any
+   * time through `reconfigure()`, for example only while a fullscreen game
+   * has focus.
+   * 可変リフレッシュレート（アダプティブシンク、FreeSync、G-Sync Compatible）。
+   * パネルは一定の間隔ではなく、フレームごとにそれを待って更新します。コネクターが
+   * `vrr_capable` を示す出力だけが対応し、切り替えにはモードセットを伴うことが
+   * あります。既定は `false`。フルスクリーンのゲームにフォーカスがある間だけなど、
+   * `reconfigure()` でいつでも切り替えられます。
+   */
+  vrr?: boolean;
+  /**
+   * Whether a client buffer may go straight onto the display's planes (direct
+   * scanout) instead of being composited. `false` composites every frame,
+   * fullscreen windows included, which costs a copy per frame and avoids
+   * flicker some drivers show with scanout (NVIDIA with some games). Tearing
+   * still works without it: the composited frame is flipped asynchronously.
+   * Default `true`.
+   * クライアントのバッファを合成せずにディスプレイのプレーンへ直接載せる
+   * （ダイレクトスキャンアウト）かどうか。`false` にすると全画面ウィンドウも含めて
+   * 毎フレーム合成します。フレームごとにコピーが増える代わりに、一部のドライバーで
+   * スキャンアウト時に出るちらつき（NVIDIA と一部のゲーム）を避けられます。
+   * テアリングはこれがなくても動作し、合成したフレームを非同期にフリップします。
+   * 既定は `true`。
+   */
+  directScanout?: boolean;
 }
 
 /**
@@ -1488,6 +1705,23 @@ export interface OutputStateSnapshot {
   /** EDID advertises HDR (CTA-861 static metadata block). */
   hdrSupported: boolean;
   /**
+   * What the EDID's HDR static metadata says, luminances included. Absent when
+   * `hdrSupported` is false.
+   * EDID の HDR 静的メタデータの内容（輝度を含む）。`hdrSupported` が false の
+   * ときは存在しません。
+   */
+  hdrCapabilities?: HdrCapabilitiesInfo;
+  /**
+   * The HDR10 signal this output is driven with right now. Absent while it
+   * runs SDR, including when `hdr` is configured but the display cannot take
+   * it. Updates when the display config or, for `sdrLuminance: "backlight"`,
+   * the brightness changes.
+   * この出力を今駆動している HDR10 の状態。SDR で動作している間は存在せず、
+   * `hdr` を設定してもディスプレイが対応していない場合も同様です。表示設定や、
+   * `sdrLuminance: "backlight"` のときは明るさが変わると更新されます。
+   */
+  hdr?: HdrStateInfo;
+  /**
    * Link capability for HDMI connectors. Absent for non-HDMI outputs and for
    * sinks publishing no vendor block.
    *
@@ -1581,6 +1815,39 @@ export interface OutputController {
    * アイドルデーモンからは wlr-output-power-management（`wlopm`）で同じ操作ができます。
    */
   setPower(power: OutputPower, options?: OutputPowerOptions): void;
+  /**
+   * Adds an output with no connector and returns its name. From then on it is
+   * an ordinary output: clients see it, `configure` places it (right of the
+   * connected outputs unless told otherwise), the pointer crosses onto it and
+   * screen capture records it. Only the TTY backend has headless outputs.
+   * コネクターのない出力を追加し、その名前を返します。以後は通常の出力と同じく、
+   * クライアントから見え、`configure` で配置され（指定がなければ接続中の出力の右）、
+   * ポインターが移動でき、画面キャプチャの対象になります。TTY バックエンドのみ対応です。
+   */
+  create(options: HeadlessOutputOptions): string;
+  /**
+   * Gives an output `create` made another size in pixels. It keeps its
+   * wl_output, so clients and the layer surfaces and windows on it stay.
+   * `create` で作った出力のサイズ（ピクセル）を変更します。wl_output はそのまま
+   * なので、クライアントや出力上のレイヤーサーフェス、ウィンドウはそのまま残ります。
+   */
+  resize(outputName: string, size: HeadlessOutputSize): void;
+  /**
+   * Removes an output `create` made. / `create` で作った出力を削除します。
+   */
+  remove(outputName: string): void;
+  /**
+   * Sets the colour every output shows where nothing is drawn, default
+   * `"#141a21"`. Called while the config loads, it is in force from the first
+   * frame, before the config has drawn anything and while a session that
+   * starts locked waits for its lock surface. A config reload resets it.
+   * Fullscreen windows still sit on black.
+   * 何も描画されていない部分に全出力が表示する色を設定します（既定は `"#141a21"`）。
+   * 設定の読み込み中に呼べば、設定が何かを描画する前、またロック状態で開始した
+   * セッションがロック画面を待つ間も含め、最初のフレームから適用されます。
+   * 設定の再読み込みで既定に戻ります。全画面ウィンドウの背後は引き続き黒です。
+   */
+  setClearColor(color: import("./composition").CompositionColor): void;
 }
 
 export interface WorkspaceConfigEntry {
@@ -1658,6 +1925,20 @@ export interface WorkspaceActivateEvent {
 }
 
 /**
+ * A client (an ext-workspace bar) asked to create a workspace.
+ * クライアント（ext-workspace 対応バー）がワークスペースの作成を要求したイベント。
+ */
+export interface WorkspaceCreateEvent {
+  /** The group (`WorkspaceGroupConfig.id`) to create it in. / 作成先のグループ。 */
+  groupId?: string;
+  /**
+   * The name the client asked for; the config decides what to create.
+   * クライアントが指定した名前。何を作るかは設定側が決めます。
+   */
+  name: string;
+}
+
+/**
  * A client (KDE's Pager or taskbar) asked to move a window to a workspace.
  * クライアント（KDE の Pager やタスクバー）がウィンドウをワークスペースへ
  * 移動するよう要求したイベント。
@@ -1696,6 +1977,17 @@ export interface WorkspaceController {
      * 要求したときに呼ばれます（`virtualDesktops` 設定時のみ）。
      */
     onMoveWindow(listener: (event: WorkspaceMoveWindowEvent) => void): () => void;
+    /**
+     * Called when a client such as a bar asks to create a workspace
+     * (ext-workspace `create_workspace`). Bars are offered the request only
+     * while a listener is registered. Publish the new workspace from
+     * `configure` (and call `reconfigure`) so the client sees it.
+     * バーなどのクライアントがワークスペースの作成を要求したときに呼ばれます
+     * （ext-workspace の `create_workspace`）。リスナーがある間だけバーに
+     * この要求を許可します。新しいワークスペースは `configure` から公開し
+     * （`reconfigure` を呼び）、クライアントに見えるようにしてください。
+     */
+    onCreate(listener: (event: WorkspaceCreateEvent) => void): () => void;
   };
 }
 
@@ -1733,6 +2025,14 @@ export interface LayerController {
   readonly list: string[];
   /** All current layer snapshots, keyed by id. */
   readonly current: Record<string, WaylandLayerSnapshot>;
+  /**
+   * Every layer surface from the bottom of the stack to its top: background,
+   * bottom, top, overlay, and within one of those in the order the compositor
+   * stacks them.
+   * スタックの下から上へ並べた全レイヤーサーフェス。background、bottom、top、
+   * overlay の順で、同じ層の中はコンポジターの重ね順です。
+   */
+  readonly stacked: WaylandLayerSnapshot[];
   /** Snapshots filtered to a single output (matched by `Output.name()`). */
   forOutput(outputName: string): WaylandLayerSnapshot[];
   /**
@@ -1908,17 +2208,70 @@ export interface KeyBindingOptions {
    * 離したときだけ発火します。長押し（ドラッグや途中でやめた組み合わせ）では発火しません。
    */
   within?: number;
+  /**
+   * Also fire while the session is locked, e.g. volume and brightness keys.
+   * Keys only, not taps, wheel or mouse buttons.
+   * セッションのロック中も発火します（音量・明るさキーなど）。キー専用で、タップ、
+   * ホイール、マウスボタンには使えません。
+   */
+  locked?: boolean;
+  /**
+   * Fire again at the keyboard's repeat delay and rate while the key is held.
+   * Keys with `on: "press"` only.
+   * キーを押している間、キーボードのリピート遅延と速度で繰り返し発火します。
+   * `on: "press"` のキー専用です。
+   */
+  repeat?: boolean;
+  /**
+   * Bare modifiers with `on: "release"` only: fire whenever the modifier goes
+   * up, also after it was held for a chord such as Alt+Tab, instead of only
+   * after a bare tap. It follows the keyboard's modifier state, so a virtual
+   * keyboard letting go of the modifier without a key event (`wtype -m alt`)
+   * fires it too, and so does any other use of it: `Shift` after every capital
+   * letter, `Alt` after an Alt+drag. Cannot be combined with `within`.
+   * 修飾キー単体＋`on: "release"` 専用: 修飾キー単体のタップだけでなく、Alt+Tab
+   * のような組み合わせで押していた後も、修飾キーが離されるたびに発火します。
+   * キーボードの修飾キー状態に従うので、仮想キーボードがキーイベントなしで
+   * 修飾キーを離した場合（`wtype -m alt`）も発火します。ほかの用途で押した後も
+   * 同じで、`Shift` なら大文字を打つたび、`Alt` なら Alt+ドラッグの後に発火します。
+   * `within` とは併用できません。
+   */
+  transparent?: boolean;
+  /**
+   * Keys and mouse buttons only: run the handler and still deliver the key or
+   * the button to the client it was meant for, instead of taking it. A bare
+   * modifier tap and a wheel direction are rejected. Like every binding, it
+   * fires only with exactly the shortcut's modifiers held.
+   * キーとマウスボタン専用: ハンドラーを実行しつつ、キーやボタンを奪わずに本来の
+   * クライアントへも届けます。修飾キー単体のタップとホイール方向は拒否されます。
+   * ほかのバインドと同じく、修飾キーがショートカットと完全に一致するときだけ発火します。
+   */
+  nonConsuming?: boolean;
 }
 
 /**
- * Registers compositor-level keyboard and discrete mouse-wheel shortcuts.
- * コンポジターレベルのキーボードおよびマウスホイールショートカットを登録します。
+ * Registers compositor-level keyboard, side-button and discrete mouse-wheel shortcuts.
+ * コンポジターレベルのキーボード、サイドボタンおよびマウスホイールショートカットを登録します。
  *
  * Shortcuts are identified by a string `id` (shown in help UIs). The `shortcut`
  * string uses modifier+key notation such as `"Super+T"`, `"Super+Shift+Left"`,
- * or `"Super+WheelScrollUp"`.
+ * `"Super+WheelScrollUp"` or `"Super+MouseForward"`. `"Super+code:10"` names
+ * the physical key with xkb keycode 10 (the evdev code plus 8), whatever the
+ * layout puts on it.
+ * `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack` and `MouseForward` use
+ * the standard Linux button codes.
+ * Mouse button shortcuts only accept `on: "press"`; their release is consumed
+ * with the press (left to the client with `nonConsuming`), while unmatched
+ * buttons keep reaching applications.
  * ショートカットは文字列 `id` で識別されます（ヘルプ UI などに表示されます）。
- * `shortcut` は `"Super+T"` や `"Super+Shift+Left"` のような記法を使います。
+ * `shortcut` は `"Super+T"`、`"Super+Shift+Left"`、`"Super+WheelScrollUp"`、
+ * `"Super+MouseForward"` のような記法を使います。`"Super+code:10"` は、
+ * レイアウトに関係なく xkb キーコード 10（evdev コード + 8）の物理キーを指します。
+ * `MouseLeft`、`MouseRight`、`MouseMiddle`、`MouseBack`、`MouseForward` は
+ * Linux 標準のボタンコードを使います。
+ * マウスボタンのショートカットは `on: "press"` のみ指定でき、リリースも押下と一緒に
+ * 消費されます（`nonConsuming` ならクライアントに届きます）。一致しなかったボタンは
+ * これまでどおりアプリケーションに届きます。
  *
  * @example
  * ```ts
@@ -1932,7 +2285,7 @@ export interface KeyBindingOptions {
  */
 export interface KeyBindingController {
   /**
-   * Register a keyboard or mouse-wheel shortcut. `id` must be unique;
+   * Register a keyboard, side-button or mouse-wheel shortcut. `id` must be unique;
    * registering the same id twice replaces the previous binding.
    * ショートカットを登録します。`id` は一意である必要があります。
    * 同じ `id` を2回登録すると前のバインドが上書きされます。
@@ -1943,6 +2296,15 @@ export interface KeyBindingController {
     handler: () => void,
     options?: KeyBindingOptions,
   ): void;
+  /**
+   * Whether the binding handler running now runs again because its key is
+   * held (`repeat: true`). False for the press and outside a handler,
+   * including after an `await` inside one.
+   * 実行中のバインドハンドラーが、キーを押し続けたことによるリピートで呼ばれて
+   * いるかどうか。押した時の呼び出しとハンドラーの外（ハンドラー内の
+   * `await` の後を含む）では false です。
+   */
+  isRepeat(): boolean;
 }
 
 /**
@@ -2388,6 +2750,47 @@ export interface CursorController {
    * ```
    */
   overrideKind(kind: CursorKind | "none" | null): void;
+
+  /**
+   * Draw the cursor image scaled along its own axes, then rotated, both around
+   * its hotspot, until called again; `null` (or the identity) draws it as is.
+   * `rotate` is in degrees, clockwise; a negative scale mirrors the image.
+   * `scaleAxis` turns the two scale axes without turning the image.
+   * Scales must be non-zero and within ±8. While a transform is set the cursor
+   * is drawn into the frame instead of on the cursor plane. Not shown in a
+   * nested (windowed) session, where the host draws the cursor.
+   * カーソル画像をホットスポットを中心に、自身の軸方向へ拡大縮小してから回転して
+   * 描きます（再度呼ぶまで）。`null`（または無変換）でそのまま描きます。`rotate` は
+   * 時計回りの度数で、負のスケールは画像を反転します。スケールは 0 以外かつ ±8 以内
+   * です。変換中のカーソルはカーソルプレーンではなくフレームに描かれます。ネスト
+   * （ウィンドウ内）実行ではホストがカーソルを描くため反映されません。
+   *
+   * @example
+   * ```ts
+   * // Stretch along the direction of travel and lean into it.
+   * COMPOSITOR.cursor.setTransform({ rotate: -12, scaleX: 1.3, scaleY: 0.85 });
+   * COMPOSITOR.cursor.setTransform(null);
+   * ```
+   */
+  setTransform(transform: CursorTransform | null): void;
+}
+
+/**
+ * `COMPOSITOR.cursor.setTransform`. Omitted fields keep the identity
+ * (`rotate: 0`, scales `1`, `scaleAxis: 0`). / 省略したフィールドは無変換のままです。
+ */
+export interface CursorTransform {
+  /** Degrees, clockwise. / 時計回りの度数。 */
+  rotate?: number;
+  scaleX?: number;
+  scaleY?: number;
+  /**
+   * Degrees, clockwise, the scale's axes are turned from the image's own. The
+   * image is not turned by it: `{ scaleX: 1.5, scaleAxis: 45 }` stretches an
+   * upright cursor along the diagonal.
+   * スケールの軸を画像の軸から時計回りに回す度数。画像自体は回転しません。
+   */
+  scaleAxis?: number;
 }
 
 /**
@@ -2451,6 +2854,26 @@ export interface CursorPosition {
 
 export interface BorderValue {
   px: MaybeSignal<number>;
+  color: MaybeSignal<string>;
+}
+
+/**
+ * One CSS `text-shadow` layer. Lengths are logical pixels.
+ * CSS の `text-shadow` 1 層分。長さは論理ピクセル。
+ */
+export interface TextShadowValue {
+  /** Horizontal offset. / 水平オフセット。 */
+  x?: MaybeSignal<number>;
+  /** Vertical offset. / 垂直オフセット。 */
+  y?: MaybeSignal<number>;
+  /** Blur radius (CSS semantics). / ぼかし半径（CSS と同じ意味）。 */
+  blur?: MaybeSignal<number>;
+  /**
+   * Grows the glyphs before the blur, as `box-shadow`'s spread: a dense glow
+   * rather than a faint halo. / ぼかす前にグリフを太らせます（`box-shadow`
+   * の spread と同じ）。淡い光でなく濃いグローになります。
+   */
+  spread?: MaybeSignal<number>;
   color: MaybeSignal<string>;
 }
 
@@ -2565,6 +2988,13 @@ export interface SSDStyle {
    * 「…」にします（既定の `"clip"` は切り落とし）。
    */
   textOverflow?: MaybeSignal<"clip" | "ellipsis">;
+  /**
+   * A label's shadow (CSS `text-shadow`, one layer): its text again, offset,
+   * blurred and tinted, under it. With no offset and a blur it is a glow.
+   * ラベルの影（CSS の `text-shadow`、1 層）。オフセット・ぼかし・色付けした
+   * テキストをその下に描きます。オフセットなしでぼかすとグローになります。
+   */
+  textShadow?: MaybeSignal<TextShadowValue>;
   lineHeight?: MaybeSignal<number>;
 }
 
@@ -2958,6 +3388,21 @@ export interface ManagedWindowProps extends ComponentProps {
    * require the client to send `wp_tearing_control`).
    */
   allowTearing?: MaybeSignal<boolean>;
+  /**
+   * Keep the pointer inside the window while it has keyboard focus: motion that starts over the
+   * client area stops at its edge, and the client keeps getting relative motion. Unlike a
+   * pointer confinement the client asks for, this needs nothing from the client, which suits X11
+   * games that grab the pointer and warp it back to the centre (Minecraft under Xwayland).
+   * Ignoring app pointer locks (`COMPOSITOR.cursor.setAppLockIgnored`, `bindAppLockIgnoreModifier`) releases it too, as do
+   * an open menu and a window move or resize. Default `false`.
+   * キーボードフォーカスがある間、ポインターをウィンドウ内に留めます。クライアント領域の上で
+   * 始まった移動はその端で止まり、クライアントには相対移動が届き続けます。クライアントが求める
+   * ポインターの閉じ込めと違ってクライアント側の対応が不要なので、ポインターをグラブして中央へ
+   * ワープさせる X11 のゲーム（Xwayland 上の Minecraft）に向いています。アプリのポインターロックを
+   * 無視している間（`COMPOSITOR.cursor.setAppLockIgnored`、`bindAppLockIgnoreModifier`）と、メニューを開いている間、
+   * ウィンドウの移動・リサイズ中も解除されます。既定は `false`。
+   */
+  confinePointer?: MaybeSignal<boolean>;
   /** Z-order within the scene graph. Higher values render on top. / シーングラフ内の z オーダー。値が大きいほど上に描画されます。 */
   zIndex?: MaybeSignal<number>;
   /** Overall opacity from `0.0` (transparent) to `1.0` (opaque). / 全体の不透明度（`0.0` = 透明、`1.0` = 不透明）。 */
@@ -3073,6 +3518,263 @@ export interface CompositorEffectController extends CompositorEffectConfig {
  * });
  * ```
  */
+/**
+ * A systemd-logind action, named as in `logind.conf`.
+ * systemd-logind のアクション。`logind.conf` での名前です。
+ */
+export type PowerAction =
+  | "suspend"
+  | "hibernate"
+  | "hybrid-sleep"
+  | "suspend-then-hibernate"
+  | "sleep"
+  | "lock"
+  | "poweroff"
+  | "reboot"
+  | "halt";
+
+/**
+ * What logind does when the lid closes, by situation: its `HandleLidSwitch`,
+ * `HandleLidSwitchExternalPower` and `HandleLidSwitchDocked` settings.
+ * 蓋を閉じたときの logind の動作（状況別）。`HandleLidSwitch`・
+ * `HandleLidSwitchExternalPower`・`HandleLidSwitchDocked` の設定値です。
+ */
+export interface LogindLidActions {
+  /** On battery. / バッテリー駆動時。 */
+  lid: string;
+  /** On external power. / 外部電源接続時。 */
+  externalPower: string;
+  /** With another display connected. / 他のディスプレイ接続時。 */
+  docked: string;
+}
+
+/** `COMPOSITOR.power.state`. */
+export interface PowerState {
+  /**
+   * Whether the machine runs on external power; `undefined` until known and
+   * in a nested session.
+   * 外部電源で動いているか。分かるまでとネスト実行中は `undefined`。
+   */
+  externalPower?: boolean;
+  /**
+   * logind's lid settings; `undefined` until logind answers and in a nested
+   * session.
+   * logind の蓋の設定。logind が応答するまでとネスト実行中は `undefined`。
+   */
+  logindLidActions?: LogindLidActions;
+}
+
+export interface ResumeEvent {
+  /**
+   * What the lid switch reported last; `undefined` without one. A broken
+   * switch can still report closed after the lid was opened.
+   * 蓋スイッチが最後に報告した状態。スイッチが無ければ `undefined`。壊れたスイッチは
+   * 蓋を開けた後も「閉じている」と報告し続けることがあります。
+   */
+  lidClosed?: boolean;
+}
+
+export type ResumeListener = (event: ResumeEvent) => void;
+export type PowerStateListener = (state: PowerState) => void;
+
+export interface PowerTakeOverOptions {
+  /**
+   * Handle the lid switch instead of logind, which then leaves it alone: the
+   * config decides, through `COMPOSITOR.event.onLidSwitch`, and suspends with
+   * `COMPOSITOR.power.suspend()`. Default `false`.
+   * 蓋スイッチの処理を logind から引き受けます。logind は蓋に反応しなくなり、
+   * 設定が `COMPOSITOR.event.onLidSwitch` で判断して、`COMPOSITOR.power.suspend()`
+   * などでスリープさせます。既定は `false`。
+   */
+  lid?: boolean;
+}
+
+/**
+ * `COMPOSITOR.power`: suspend and the like through systemd-logind, and the lid
+ * switch taken from it. Only the TTY backend talks to logind; in a nested
+ * session these do nothing.
+ * `COMPOSITOR.power`: systemd-logind を通じたスリープなどの操作と、蓋スイッチの
+ * 引き受け。logind とやり取りするのは TTY バックエンドだけで、ネスト実行中は何もしません。
+ */
+export interface PowerController {
+  /**
+   * What the config handles instead of logind. Say it again after every
+   * reload: a reloaded config that does not gives the lid back to logind.
+   * logind の代わりに設定が扱うものを宣言します。リロードのたびに宣言し直してください。
+   * 宣言しなかったリロード後の設定では、蓋は logind に戻ります。
+   */
+  takeOver(options: PowerTakeOverOptions): void;
+  /** Ask logind to suspend. / logind にサスペンドを依頼します。 */
+  suspend(): void;
+  /** Ask logind to hibernate. / logind にハイバネートを依頼します。 */
+  hibernate(): void;
+  /** Ask logind for `action`. / logind に `action` を依頼します。 */
+  perform(action: PowerAction): void;
+  /** The latest power state; `undefined` before the first report. / 最新の電源状態。最初の報告までは `undefined`。 */
+  readonly state: PowerState | undefined;
+  /** Calls `listener` when the power state changes. / 電源状態が変わると `listener` を呼びます。 */
+  onStateChange(listener: PowerStateListener): () => void;
+  /**
+   * Calls `listener` when the system is back from a suspend or hibernation,
+   * whoever started it. Whether this or the lid opening comes first is not
+   * defined.
+   * サスペンドやハイバネートから復帰したときに `listener` を呼びます（誰が始めたかに
+   * よらず）。これと蓋が開いた通知のどちらが先に届くかは決まっていません。
+   */
+  onResume(listener: ResumeListener): () => void;
+}
+
+/** GPU vendor, from its PCI vendor id. / PCI ベンダー ID から判定した GPU のベンダー。 */
+export type GpuVendor = "intel" | "amd" | "nvidia" | "other";
+
+/** One GPU of the seat. / シートの GPU 1 台分の情報。 */
+export interface GpuInfo {
+  /**
+   * Where the GPU sits, e.g. `"pci-0000:03:00.0"` (udev's `ID_PATH`). It stays
+   * the same across reboots: name a GPU by this in a config.
+   * GPU の接続位置（例: `"pci-0000:03:00.0"`。udev の `ID_PATH`）。再起動しても
+   * 変わらないので、設定で GPU を指すときはこれを使います。
+   */
+  readonly id: string;
+  /**
+   * `"card1"`. Numbered in probe order, so it can change between boots and
+   * when a GPU is plugged in again: for logs and display only, never for a
+   * config to match on.
+   * `"card1"`。認識された順に番号が付くため、起動ごとや抜き差しで変わることがあります。
+   * ログや表示用で、設定での照合には使わないでください。
+   */
+  readonly dynamicCardId: string;
+  /**
+   * `"/dev/dri/renderD129"`; numbered like `dynamicCardId`, so it can change
+   * too. `null` for a display-only device.
+   * `"/dev/dri/renderD129"`。`dynamicCardId` と同じく番号は変わりえます。
+   * 表示専用のデバイスでは `null`。
+   */
+  readonly renderNode: string | null;
+  readonly vendor: GpuVendor;
+  /** PCI vendor id; 0 when not on PCI. / PCI ベンダー ID。PCI 以外では 0。 */
+  readonly vendorId: number;
+  /** PCI device id; 0 when not on PCI. / PCI デバイス ID。PCI 以外では 0。 */
+  readonly deviceId: number;
+  /**
+   * Kernel driver: `"i915"`, `"xe"`, `"amdgpu"`, `"nvidia"`, `"nouveau"`, ...
+   * カーネルドライバ名。
+   */
+  readonly driver: string | null;
+  /**
+   * Model name from the hardware database, e.g. `"Navi 32 [Radeon RX 7800 XT]"`.
+   * ハードウェアデータベースのモデル名。
+   */
+  readonly name: string | null;
+  /**
+   * The firmware showed the boot screen on this GPU (on a hybrid laptop,
+   * usually the integrated one).
+   * ファームウェアが起動画面を表示した GPU（ハイブリッドノートでは通常は内蔵 GPU）。
+   */
+  readonly bootVga: boolean;
+  /**
+   * The kernel reports the GPU as removable (a Thunderbolt eGPU and the like).
+   * カーネルが取り外し可能と報告している GPU（Thunderbolt の eGPU など）。
+   */
+  readonly removable: boolean;
+  /**
+   * Connectors with a display connected, named like outputs (`"DP-1"`).
+   * ディスプレイが繋がっているコネクタ。出力と同じ名前（`"DP-1"`）です。
+   */
+  readonly outputs: readonly string[];
+  /**
+   * Everything is composited on this GPU. Inside `selectRender` it marks the
+   * GPU ShojiWM would pick on its own.
+   * すべての合成をこの GPU で行っています。`selectRender` の中では、ShojiWM が自動で
+   * 選ぶ GPU を示します。
+   */
+  readonly isRender: boolean;
+  /**
+   * ShojiWM opened the GPU: it drives its displays and could composite on it.
+   * `SHOJI_TTY_DRM_DEVICE` can leave GPUs out.
+   * ShojiWM がこの GPU を開いて使っています（画面の表示や合成に使えます）。
+   * `SHOJI_TTY_DRM_DEVICE` で除外された GPU は `false` です。
+   */
+  readonly inUse: boolean;
+}
+
+export type GpuChangeListener = (gpus: readonly GpuInfo[]) => void;
+
+/**
+ * Picks the GPU to composite on: a GPU, its `id`, `"auto"` or nothing for
+ * ShojiWM's own pick.
+ * 合成に使う GPU を選びます。GPU・その `id` を返すか、`"auto"` か何も返さなければ自動選択です。
+ */
+export type RenderGpuResolver = (
+  gpus: readonly GpuInfo[],
+) => GpuInfo | string | "auto" | null | undefined;
+
+/**
+ * `COMPOSITOR.gpu`: the seat's GPUs, and the one everything is composited on.
+ * Only the TTY backend has GPUs to report; in a nested session the list stays
+ * empty.
+ * `COMPOSITOR.gpu`: シートの GPU と、合成に使う GPU。報告されるのは TTY バックエンド
+ * だけで、ネスト実行中は一覧が空のままです。
+ */
+export interface GpuController {
+  /**
+   * Every GPU, ordered by `id`. Empty until the first report after
+   * `onEnable`; use `onChange` to be told.
+   * すべての GPU（`id` 順）。`onEnable` 後の最初の報告までは空なので、`onChange` で
+   * 受け取ってください。
+   */
+  readonly list: readonly GpuInfo[];
+  /** The GPU everything is composited on. / 合成に使っている GPU。 */
+  readonly render: GpuInfo | undefined;
+  /** The GPU with this `id`. / この `id` の GPU。 */
+  get(id: string): GpuInfo | undefined;
+  /**
+   * Calls `listener` with every GPU when one is added or removed, a display
+   * is connected or disconnected, and first after enable/reload.
+   * GPU の追加・取り外し、ディスプレイの接続・切断のとき、および enable/reload 後の
+   * 最初に、すべての GPU を渡して `listener` を呼びます。
+   */
+  onChange(listener: GpuChangeListener): () => void;
+  /**
+   * Chooses the GPU everything is composited on (like Hyprland's
+   * `AQ_DRM_DEVICES`). Register it at the top level of the config: it is
+   * asked once at startup, before `onEnable` and before any GPU is opened,
+   * and only when there is more than one GPU. Changing it takes effect at the
+   * next start; the environment variable `SHOJI_RENDER_GPU` wins over it.
+   * Displays on other GPUs keep working: their frames are composited on this
+   * GPU and copied over.
+   * すべてを合成する GPU を選びます（Hyprland の `AQ_DRM_DEVICES` に相当）。設定の
+   * トップレベルで登録してください。起動時に一度だけ、`onEnable` より前・どの GPU も
+   * 開く前に、GPU が 2 台以上あるときだけ呼ばれます。変更は次回の起動から反映され、
+   * 環境変数 `SHOJI_RENDER_GPU` が優先されます。他の GPU に繋がった画面もそのまま
+   * 使え、その画面はこの GPU で合成してから転送されます。
+   *
+   * @example
+   * ```ts
+   * COMPOSITOR.gpu.selectRender((gpus) =>
+   *   gpus.find((gpu) => gpu.vendor === "amd" && !gpu.bootVga) ?? "auto"
+   * );
+   * ```
+   */
+  selectRender(resolver: RenderGpuResolver): void;
+  /**
+   * Environment that makes a program render on `gpu` (PRIME render offload),
+   * for `COMPOSITOR.process.spawn`'s `env`.
+   * プログラムを `gpu` で描画させるための環境変数（PRIME レンダーオフロード）。
+   * `COMPOSITOR.process.spawn` の `env` に渡します。
+   *
+   * @example
+   * ```ts
+   * const dgpu = COMPOSITOR.gpu.list.find((gpu) => !gpu.bootVga);
+   * COMPOSITOR.process.spawn({
+   *   command: "steam",
+   *   env: dgpu ? COMPOSITOR.gpu.offloadEnv(dgpu) : {},
+   * });
+   * ```
+   */
+  offloadEnv(gpu: GpuInfo): Record<string, string>;
+}
+
 export interface CompositorDefinition {
   /**
    * Lifecycle and window/layer/output/input event bus.
@@ -3305,6 +4007,42 @@ export interface CompositorDefinition {
    * ```
    */
   pointer: PointerController;
+  /**
+   * Session-wide settings.
+   * セッション全体の設定。
+   *
+   * @example Start locked: the lock screen doubles as the login screen
+   * / ロックした状態で起動（ロック画面をログイン画面として使う）
+   * ```ts
+   * COMPOSITOR.session.startLocked = true;
+   * COMPOSITOR.process.once("locker", { command: ["hyprlock"] });
+   * ```
+   */
+  session: SessionController;
+  /**
+   * Suspend and the like through systemd-logind, and the lid switch.
+   * systemd-logind を通じたスリープなどの操作と、蓋スイッチ。
+   *
+   * @example
+   * ```ts
+   * COMPOSITOR.power.takeOver({ lid: true });
+   * COMPOSITOR.event.onLidSwitch(({ closed, initial }) => {
+   *   if (closed && !initial) COMPOSITOR.power.suspend();
+   * });
+   * ```
+   */
+  power: PowerController;
+  /**
+   * The seat's GPUs, and the one everything is composited on.
+   * シートの GPU と、合成に使う GPU。
+   *
+   * @example
+   * ```ts
+   * COMPOSITOR.gpu.selectRender((gpus) => gpus.find((gpu) => gpu.driver === "amdgpu"));
+   * COMPOSITOR.gpu.onChange((gpus) => console.log(gpus.map((gpu) => gpu.name)));
+   * ```
+   */
+  gpu: GpuController;
   runtime: RuntimeController;
   /**
    * Per-window scene-tree composition. Assign a function to control what chrome
@@ -3361,6 +4099,43 @@ export interface CompositorDefinition {
 
 export interface PreloadController {}
 
+export interface SessionController {
+  /** Select exact runtime roots behind a transparent lock; returns protocol lock state. */
+  configureLockBackground: typeof import("./session-lock").configureLockBackground;
+  /**
+   * Whether the session is locked now. A key binding registered `locked`
+   * reads it to tell which of the two states fired it.
+   * 現在セッションがロックされているかどうか。`locked` で登録したキーバインドは、
+   * これを読んでどちらの状態で発火したかを区別できます。
+   */
+  isLocked(): boolean;
+  /**
+   * Start with the session locked: only ext-session-lock surfaces (and any
+   * explicitly configured lock background roots) are drawn. Input reaches only
+   * the locker, until a locker (Quickshell's
+   * `WlSessionLock`, hyprlock, swaylock, ...) locks and then unlocks. The
+   * config has to start that locker itself. With automatic login this makes
+   * the lock screen the login screen. Default `false`.
+   *
+   * Read once, when the config first loads (set it at the top level of the
+   * config); a hot reload does not lock. A config that fails to load starts
+   * unlocked, since its locker would not start either. `Ctrl+Alt+F<n>` still
+   * switches VTs while locked, in case the locker never shows up.
+   *
+   * セッションをロックした状態で起動します。ロッカー（Quickshell の
+   * `WlSessionLock`、hyprlock、swaylock など）がロックして解除するまで、
+   * ext-session-lock のサーフェス以外は描画されず、入力もそこにしか届きません。
+   * ロッカーは設定側で起動してください。自動ログインと組み合わせると
+   * ロック画面がログイン画面になります。既定値は `false`。
+   *
+   * 設定の初回読み込み時に一度だけ読まれます（設定のトップレベルで指定して
+   * ください）。ホットリロードではロックしません。設定の読み込みに失敗した
+   * 場合はロッカーも起動しないため、ロックせずに起動します。ロッカーが現れない
+   * ときのため、ロック中も `Ctrl+Alt+F<n>` で VT を切り替えられます。
+   */
+  startLocked: boolean;
+}
+
 /**
  * Debug knobs. Toggles here are surfaced into compositor overlays / logs and
  * do not affect production behavior. Read-write properties take effect on the
@@ -3377,7 +4152,9 @@ export interface DebugController {
 
   /**
    * Enable or disable the built-in timescope profiler. Disabling after it was
-   * enabled dumps `summary.txt` and `report.html` under `~/shoji_wm/logs/`.
+   * enabled dumps `summary.txt` and `report.html` in the session log directory:
+   * `$XDG_STATE_HOME/shoji_wm/logs/`, defaulting to
+   * `~/.local/state/shoji_wm/logs/`, or `SHOJI_LOG_DIR` when set.
    */
   enableProfile(enabled: boolean): void;
 
@@ -3463,6 +4240,9 @@ export interface ReactiveWaylandWindowSignals {
   parentId: import("./signals").ReadonlySignal<string | undefined>;
   plasma: import("./signals").ReadonlySignal<PlasmaSurfaceState | undefined>;
   minimizedGeometry: import("./signals").ReadonlySignal<WindowPosition | undefined>;
+  foreignToplevelId: import("./signals").ReadonlySignal<string | undefined>;
+  tag: import("./signals").ReadonlySignal<string | undefined>;
+  contentType: import("./signals").ReadonlySignal<WindowContentType | undefined>;
   icon: import("./signals").ReadonlySignal<WindowIcon | undefined>;
   interaction: import("./signals").ReadonlySignal<WindowCompositionInteractionSnapshot>;
   output: import("./signals").ReadonlySignal<string | undefined>;
@@ -3508,6 +4288,8 @@ export interface WaylandWindowActions {
   fullscreen(): void;
   unfullscreen(): void;
   focus(): void;
+  unfocus(): void;
+  focusOnRequest(): void;
   scheduleAnimation(options: ManagedWindowScheduleAnimationOptions): void;
   cancelAnimation(channel?: string): void;
   setCloseAnimationDuration(durationMs: number): void;

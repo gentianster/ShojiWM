@@ -131,7 +131,8 @@ identity inside the function that decides what it gets.
 Both are signals, so the decision is re-made when the value changes (a browser
 that sets its `app_id` after mapping still ends up with the right effect). To
 find the value for an app you use, log it once and look in
-`~/shoji_wm/logs/latest.log`:
+`$XDG_STATE_HOME/shoji_wm/logs/latest.log` (by default,
+`~/.local/state/shoji_wm/logs/latest.log`, or under `SHOJI_LOG_DIR` when set):
 
 ```ts
 COMPOSITOR.effect.layer = (layer) => {
@@ -188,9 +189,10 @@ COMPOSITOR.window.composition = (window) => {
 };
 ```
 
-The default config does exactly this for kitty and ghostty (search for
-`TERMINALS` in `packages/config/src/index.tsx`), with the liquid-glass shader
-below instead of a plain blur.
+The [Rust port of the previous default config](./languages.md#the-previous-default-config-in-rust)
+does exactly this for kitty and ghostty (search for `TERMINALS` in
+`src/shojiwm_rs/examples/default_config/main.rs`), with the liquid-glass
+shader below instead of a plain blur.
 
 :::note The application has to be translucent
 The blur is drawn **behind** the client, so it only shows through where the
@@ -202,7 +204,7 @@ the effect.
 
 ### Stronger liquid glass
 
-The default config's liquid-glass stage bends the backdrop only slightly. Its
+That liquid-glass stage bends the backdrop only slightly. Its
 uniforms control the look:
 
 | Uniform | Effect |
@@ -217,8 +219,8 @@ uniforms control the look:
 shaderStage(loadShader('./src/effect/liquid-glass.frag'), {
   uniforms: {
     glass_radius_px: -1.0,
-    distortion_depth: 0.35,    // default config: 0.2
-    distortion_strength: 0.4,  // default config: 0.15
+    distortion_depth: 0.35,    // the Rust port: 0.2
+    distortion_strength: 0.4,  // the Rust port: 0.15
     chromatic_shift_px: 4.0,
     glass_tint: 0.85,
   },
@@ -296,6 +298,12 @@ subsurfaces, and server-side decorations. A full-source replacement applies
 to that entire image; subsurfaces are not drawn a second time above it.
 Popups remain independently composed. A root-surface source continues to
 exclude subsurfaces.
+
+In a window's `behind` and `behindRootSurface` slots, an effect whose only
+input is `backdropSource()` reads what lies under the window (plus its
+`outsets`), as it is drawn. A translucent window over it then shows the blurred
+or tinted scene, not a second copy of itself. In `inFront` and `replace`,
+`backdropSource()` still reads the window itself, like `windowSource()`.
 
 ### Subsurfaces
 

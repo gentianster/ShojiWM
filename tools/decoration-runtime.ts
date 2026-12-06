@@ -1,4 +1,7 @@
 interface EmbeddedRuntimeBridge {
+  configureLockBackground(background: import("../packages/shoji_wm/src/session-lock").LockBackgroundSelection): boolean;
+  isSessionLocked(): boolean;
+  isKeyRepeat(): boolean;
   createOverlay(output: string, placement: string, maxDuration: number, effect: unknown, persistent: boolean): number;
   waitOverlay(id: number): Promise<void>;
   waitOverlayClosed(id: number): Promise<void>;
@@ -318,12 +321,15 @@ import {
   isSignal,
   installAssetResolverBridge,
   installOverlayBridge,
+  installSessionLockBridge,
+  installKeyBridge,
   installProcessResolverBridge,
   installRuntimeHooks,
   enterWindowEffectDependencyScope,
   invokeKeyBinding,
   managedWindowOnlyDirtyIds,
   takePendingDebugConfig,
+  sessionStartLocked,
   takePendingCursorConfig,
   takePendingDisplayConfig,
   takePendingKeyBindingConfig,
@@ -346,10 +352,19 @@ import {
   type InputConfigDraft,
   type InputDeviceInfo,
   type KeyboardLayoutChangeEvent,
+  type LidSwitchEvent,
+  type PowerState,
+  type ResumeEvent,
+  emitPowerState,
+  emitResume,
+  type GpuInfo,
+  emitGpuState,
+  resolveRenderGpu,
+  type KeyboardFocusChangeEvent,
   type WindowCompositionFunction,
   type OutputStateSnapshot,
   type OutputInfo,
-  type WorkspaceConfig,
+  type WorkspaceConfigPayload,
   emitWorkspaceActivate,
   type PollCallback,
   type PollDirtyMode,
@@ -380,8 +395,11 @@ import {
   type WaylandPopup,
   type WaylandWindowActions,
   type WaylandWindowSnapshot,
+  type WindowDecorationClient,
   type WindowDecorationContext,
   type WindowDecorationDecision,
+  type WindowDecorationMode,
+  resolveKdeDefaultDecorationMode,
   resolveWindowDecorationDecision,
   type WindowEffectAssignment,
   type ManagedWindowAnimationEasing,
@@ -529,6 +547,20 @@ interface WindowDecorationPolicyRequest {
   inputState?: Record<string, InputDeviceInfo>;
 }
 
+interface KdeDecorationDefaultRequest {
+  requestId: number;
+  kind: "kdeDecorationDefault";
+  client: WindowDecorationClient;
+}
+
+interface SelectRenderGpuRequest {
+  requestId: number;
+  kind: "selectRenderGpu";
+  gpus: GpuInfo[];
+  /** Applied before the config loads, as `lifecycleEnable` does. */
+  environment?: Record<string, string>;
+}
+
 interface SchedulerTickRequest {
   requestId: number;
   kind: "schedulerTick";
@@ -540,6 +572,11 @@ interface SchedulerTickRequest {
   displayState?: Record<string, OutputStateSnapshot>;
   inputState?: Record<string, InputDeviceInfo>;
   keyboardLayout?: KeyboardLayoutChangeEvent;
+  lidSwitch?: LidSwitchEvent;
+  powerState?: PowerState;
+  gpus?: GpuInfo[];
+  resume?: ResumeEvent;
+  keyboardFocus?: { windowId: string | null };
 }
 
 interface WindowClosedRequest {
@@ -749,6 +786,7 @@ interface WorkspaceActivateRequest {
   workspaceId: string;
   groupId?: string;
   windowId?: string;
+  createName?: string;
   nowMs: number;
   displayState: Record<string, OutputStateSnapshot>;
   inputState?: Record<string, InputDeviceInfo>;
@@ -759,6 +797,8 @@ type RuntimeRequest =
   | EvaluateRequest
   | EvaluatePreviewRequest
   | WindowDecorationPolicyRequest
+  | KdeDecorationDefaultRequest
+  | SelectRenderGpuRequest
   | SchedulerTickRequest
   | WindowClosedRequest
   | StartCloseRequest
@@ -805,7 +845,7 @@ interface EvaluateSuccess {
   // before the open animation kicks in.
   actions?: RuntimeWindowAction[];
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
@@ -827,6 +867,24 @@ interface WindowDecorationPolicySuccess {
   decision: WindowDecorationDecision;
 }
 
+interface SelectRenderGpuSuccess {
+  requestId: number;
+  ok: true;
+  kind: "selectRenderGpu";
+  /** `null`: ShojiWM's own pick. */
+  gpuId: string | null;
+  /** The resolver threw; the config stays loaded. */
+  error?: string;
+}
+
+interface KdeDecorationDefaultSuccess {
+  requestId: number;
+  ok: true;
+  kind: "kdeDecorationDefault";
+  /** `null`: the config registered no resolver. */
+  decision: { mode: WindowDecorationMode } | null;
+}
+
 interface SchedulerTickSuccess {
   requestId: number;
   ok: true;
@@ -841,7 +899,7 @@ interface SchedulerTickSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
@@ -856,7 +914,7 @@ interface WindowClosedSuccess {
   ok: true;
   kind: "windowClosed";
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
@@ -876,6 +934,8 @@ interface RuntimeWindowAction {
     | "fullscreen"
     | "unfullscreen"
     | "focus"
+    | "unfocus"
+    | "focusOnRequest"
     | "scheduleAnimation"
     | "cancelAnimation";
   animation?: RuntimeManagedWindowAnimation;
@@ -939,7 +999,7 @@ interface InvokeHandlerSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
@@ -961,7 +1021,7 @@ interface InvokeKeyBindingSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
@@ -984,7 +1044,7 @@ interface WindowResizeSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
@@ -1005,7 +1065,7 @@ interface WindowMoveSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
@@ -1030,7 +1090,7 @@ interface WindowStateRequestSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
@@ -1063,7 +1123,7 @@ interface StartCloseSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
@@ -1093,7 +1153,7 @@ interface NativeInteractionSuccess {
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
@@ -1108,7 +1168,7 @@ interface GetEffectConfigSuccess {
   kind: "getEffectConfig";
   backgroundEffect?: CompiledEffectHandle | null;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
   processActions?: RuntimeProcessSpawnAction[];
 }
@@ -1120,7 +1180,7 @@ interface EvaluateLayerEffectsSuccess {
   effects: RuntimeLayerEffectAssignment[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
@@ -1135,7 +1195,7 @@ interface EvaluatePopupEffectsSuccess {
   effects: RuntimePopupEffectAssignment[];
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
@@ -1149,12 +1209,13 @@ interface LifecycleEnableSuccess {
   ok: true;
   kind: "lifecycleEnable";
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
   keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
   processActions?: RuntimeProcessSpawnAction[];
+  startLocked?: boolean;
 }
 
 interface LifecycleDisableSuccess {
@@ -1170,7 +1231,7 @@ interface RuntimeFailure {
   kind?: RuntimeRequest["kind"];
   error: string;
   displayConfig?: { outputs: DisplayConfigDraft };
-  workspaceConfig?: WorkspaceConfig;
+  workspaceConfig?: WorkspaceConfigPayload;
 }
 
 interface RuntimeLayerEffectAssignment {
@@ -1229,7 +1290,7 @@ function pendingDisplayConfigPayload():
   return outputs ? { outputs } : undefined;
 }
 
-function pendingWorkspaceConfigPayload(): WorkspaceConfig | undefined {
+function pendingWorkspaceConfigPayload(): WorkspaceConfigPayload | undefined {
   return takePendingWorkspaceConfig();
 }
 
@@ -1587,6 +1648,8 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
       composition = resolveComposition(loadedConfig);
       events = resolveEvents(loadedConfig);
       effectConfig = resolveEffectConfig(loadedConfig);
+      installSessionLockBridge(embeddedBridge);
+      installKeyBridge(embeddedBridge);
       installOverlayBridge(embeddedBridge, () => activeRequest);
     }
     return {
@@ -1668,6 +1731,8 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
           case "lifecycleEnable":
           case "lifecycleDisable":
           case "windowDecorationPolicy":
+          case "kdeDecorationDefault":
+          case "selectRenderGpu":
           case "workspaceActivate":
           case "pointerRegion":
           case "inputGrab":
@@ -1680,6 +1745,27 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
           requestId: request.requestId,
           ok: true,
           kind: "drainPreload",
+        });
+      } else if (request.kind === "selectRenderGpu") {
+        // Asked at startup before `lifecycleEnable`, so the config may load
+        // here; it sees the same environment `lifecycleEnable` would give it.
+        applyRuntimeEnvironment(request.environment);
+        await loadRuntimeConfig();
+        let gpuId: string | null = null;
+        let error: string | undefined;
+        try {
+          gpuId = resolveRenderGpu(request.gpus);
+        } catch (thrown) {
+          error = thrown instanceof Error
+            ? (thrown.stack ?? thrown.message)
+            : String(thrown);
+        }
+        await writeResponse(embeddedBridge, {
+          requestId: request.requestId,
+          ok: true,
+          kind: "selectRenderGpu",
+          gpuId,
+          ...(error === undefined ? {} : { error }),
         });
       } else if (request.kind === "lifecycleEnable") {
         applyRuntimeEnvironment(request.environment);
@@ -1723,6 +1809,7 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
           eventConfig,
           processConfig,
           processActions,
+          startLocked: sessionStartLocked(),
         });
       } else if (request.kind === "workspaceActivate") {
         const runtimeConfig = await loadRuntimeConfig();
@@ -1730,6 +1817,7 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
           workspaceId: request.workspaceId,
           groupId: request.groupId,
           windowId: request.windowId,
+          createName: request.createName,
         });
         const mutation = invoked
           ? collectRuntimeMutationState()
@@ -1904,10 +1992,38 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
             kind: "windowDecorationPolicy",
             decision,
           });
+        } else if (request.kind === "kdeDecorationDefault") {
+          const mode = resolveKdeDefaultDecorationMode(request.client);
+          await writeResponse(embeddedBridge, {
+            requestId: request.requestId,
+            ok: true,
+            kind: "kdeDecorationDefault",
+            decision: mode ? { mode } : null,
+          });
         } else {
           if (request.kind === "schedulerTick") {
             if (request.keyboardLayout) {
               events.emitKeyboardLayoutChange(request.keyboardLayout);
+            }
+            // Power state first: a lid policy reads it when the lid moves.
+            if (request.powerState) {
+              emitPowerState(request.powerState);
+            }
+            if (request.lidSwitch) {
+              events.emitLidSwitch(request.lidSwitch);
+            }
+            if (request.gpus) {
+              emitGpuState(request.gpus);
+            }
+            if (request.resume) {
+              emitResume(request.resume);
+            }
+            if (request.keyboardFocus) {
+              const focus: KeyboardFocusChangeEvent =
+                request.keyboardFocus.windowId == null
+                  ? {}
+                  : { windowId: request.keyboardFocus.windowId };
+              events.emitKeyboardFocusChange(focus);
             }
             const tick = processSchedulerTick(request.output);
             if (statsEnabled && tick.dirty) stats.schedulerTickDirty++;
@@ -3656,6 +3772,18 @@ function createRuntimeCacheEntry(
         action: "focus",
       });
     },
+    unfocus() {
+      entry.pendingActions.push({
+        windowId: latestSnapshot.id,
+        action: "unfocus",
+      });
+    },
+    focusOnRequest() {
+      entry.pendingActions.push({
+        windowId: latestSnapshot.id,
+        action: "focusOnRequest",
+      });
+    },
     scheduleAnimation(options) {
       const action = {
         windowId: latestSnapshot.id,
@@ -5271,6 +5399,7 @@ function tryWriteNativeCachedResponse(
   if (Array.isArray(visibleOutputs)) flags |= 1 << 10;
   if (managedWindow.zIndex !== undefined) flags |= 1 << 11;
   if (managedWindow.surfacePolicy?.opaqueRegion === "ignore") flags |= 1 << 12;
+  if (managedWindow.confinePointer) flags |= 1 << 13;
 
   const rect = managedWindow.rect;
   const fields = [
@@ -5340,6 +5469,8 @@ function writeResponse(
     | LifecycleDisableSuccess
     | DrainPreloadSuccess
     | WindowDecorationPolicySuccess
+    | KdeDecorationDefaultSuccess
+    | SelectRenderGpuSuccess
     | RuntimeFailure,
 ): Promise<void> {
   return writeResponseWithRuntimeUpdates(

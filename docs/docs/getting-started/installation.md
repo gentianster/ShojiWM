@@ -98,7 +98,21 @@ directories. It performs the following:
   left untouched).
 - Registers a **Wayland session entry**, so **ShojiWM appears in your login
   manager** — just pick it on the login screen.
-- Installs the ShojiWM **xdg-desktop-portal** backend (screen casting, etc.).
+- Installs the ShojiWM **xdg-desktop-portal** backend (screen casting and
+  screenshots) and routes those two portals to it; everything else goes to
+  xdg-desktop-portal-gtk.
+
+### Screenshots through the portal
+
+Apps that ask the portal for a screenshot (browsers, Flatpak apps) get one
+output as a PNG in the temp directory. Without `interactive` it is the output
+of the focused window, or the first output by position when no window has
+focus. With `interactive` the screen-cast picker opens and the user chooses
+the output; every output is captured when the request arrives, so the picker
+is never in the picture. Colour picking (`PickColor`) is not implemented.
+
+xdg-desktop-portal (checked with 1.22) only offers screenshots when an Access
+portal is available too; the gtk default above provides it.
 
 ### Install options
 
@@ -265,8 +279,8 @@ Where your flake inputs include the package, for example:
 ShojiWM is just the compositor — it does not ship a bar, launcher, or other shell
 UI on its own. A standard shell implementation is provided separately:
 
-- **shoji-bar-3** — [github.com/bea4dev/shoji-bar-3](https://github.com/bea4dev/shoji-bar-3)
+- **shoji-bar-4** — [github.com/bea4dev/shoji-bar-4](https://github.com/bea4dev/shoji-bar-4), a Material 3 Expressive shell that goes with the default config's window frames
 
 Follow the setup instructions in that repository's `README.md` to install and
-enable it. (The default ShojiWM config already launches `shoji-bar-3` if it is
-present.)
+enable it. (The default ShojiWM config already launches it from
+`~/.config/shoji-bar-4/target/release/shoji-bar-4` if it is present.)

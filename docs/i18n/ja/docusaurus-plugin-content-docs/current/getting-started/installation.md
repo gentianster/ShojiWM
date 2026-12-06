@@ -96,8 +96,21 @@ cd ShojiWM
   残されます）。
 - **Wayland セッションエントリ**を登録するので、**ログインマネージャーに ShojiWM が
   表示されます** —— ログイン画面で選ぶだけです。
-- ShojiWM の **xdg-desktop-portal** バックエンド（スクリーンキャストなど）を
-  インストールします。
+- ShojiWM の **xdg-desktop-portal** バックエンド（スクリーンキャストとスクリーン
+  ショット）をインストールし、この 2 つのポータルをそこへ振り向けます。それ以外は
+  xdg-desktop-portal-gtk が担当します。
+
+### ポータル経由のスクリーンショット
+
+ポータルにスクリーンショットを求めるアプリ（ブラウザや Flatpak アプリ）には、出力
+1 つ分の PNG が一時ディレクトリに作られます。`interactive` なしではフォーカス中の
+ウィンドウがある出力で、フォーカスがなければ位置が最初の出力です。`interactive`
+ではスクリーンキャストのピッカーが開き、ユーザーが出力を選びます。すべての出力は
+リクエストが届いた時点でキャプチャするので、ピッカーが写り込むことはありません。
+色の取得（`PickColor`）は未実装です。
+
+xdg-desktop-portal（1.22 で確認）は、Access ポータルもある場合にだけスクリーンショットを
+提供します。上記の gtk の既定がそれを提供します。
 
 ### インストールオプション
 
@@ -263,7 +276,7 @@ package を指定できます。既定値は `pkgs.xwayland-satellite` です。
 ShojiWM はコンポジター単体であり、バーやランチャーなどのシェル UI を自前では同梱して
 いません。標準のシェル実装は別途提供されています。
 
-- **shoji-bar-3** —— [github.com/bea4dev/shoji-bar-3](https://github.com/bea4dev/shoji-bar-3)
+- **shoji-bar-4** —— [github.com/bea4dev/shoji-bar-4](https://github.com/bea4dev/shoji-bar-4)。デフォルト設定のウィンドウの枠と揃った、Material 3 Expressive のシェルです
 
 インストールと有効化の手順は、そのリポジトリの `README.md` を参照してください。
-（ShojiWM のデフォルト設定は、`shoji-bar-3` が存在すれば自動的に起動します。）
+（ShojiWM のデフォルト設定は、`~/.config/shoji-bar-4/target/release/shoji-bar-4` が存在すれば自動的に起動します。）

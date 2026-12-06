@@ -9,9 +9,21 @@ interface RuntimeKeyBindingConfigEntry {
   shortcut: string;
   on: KeyBindingEventPhase;
   within?: number;
+  locked?: boolean;
+  repeat?: boolean;
+  transparent?: boolean;
+  non_consuming?: boolean;
 }
 
 type KeyBindingHandler = () => void;
+
+interface KeyBridge {
+  isKeyRepeat(): boolean;
+}
+
+let bridge: KeyBridge | undefined;
+
+export function installKeyBridge(value: KeyBridge): void { bridge = value; }
 
 let desiredKeyBindingEntries = new Map<string, RuntimeKeyBindingConfigEntry>();
 let desiredKeyBindingHandlers = new Map<string, KeyBindingHandler>();
@@ -68,6 +80,10 @@ export const KEY_BINDING_CONTROLLER: KeyBindingController = {
       shortcut: normalizeShortcut(shortcut),
       on: normalizePhase(options),
       ...(options?.within === undefined ? {} : { within: normalizeWithin(options.within) }),
+      ...(options?.locked ? { locked: true } : {}),
+      ...(options?.repeat ? { repeat: true } : {}),
+      ...(options?.transparent ? { transparent: true } : {}),
+      ...(options?.nonConsuming ? { non_consuming: true } : {}),
     };
 
     registrationEntriesTarget().set(id, entry);
@@ -76,6 +92,10 @@ export const KEY_BINDING_CONTROLLER: KeyBindingController = {
     if (!stagedKeyBindingEntries) {
       pendingKeyBindingConfig = true;
     }
+  },
+  isRepeat() {
+    if (!bridge) throw new Error("Read key repeat after embedded runtime initialization");
+    return bridge.isKeyRepeat();
   },
 };
 

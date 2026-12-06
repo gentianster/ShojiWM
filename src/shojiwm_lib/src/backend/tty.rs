@@ -16,13 +16,8 @@ use smithay::{
     backend::{
         allocator::{Fourcc, format::FormatSet, gbm::GbmAllocator},
         drm::{
-            DrmDevice,
-            DrmDeviceFd, 
-            DrmError,
-            DrmEvent,
-            DrmEventMetadata,
-            DrmEventTime,
-            DrmNode,
+            DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode,
+            VrrSupport,
             compositor::{CursorMoveOutcome, FrameFlags, PrimaryPlaneElement},
             exporter::gbm::{GbmFramebufferExporter, NodeFilter},
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
@@ -98,7 +93,6 @@ use crate::{
 };
 use smithay::wayland::presentation::Refresh;
 
-const CLEAR_COLOR: [f32; 4] = [0.08, 0.10, 0.13, 1.0];
 // Keep hardware cursor updates on the cursor plane, but force window/layer content through
 // the compositor for now.
 //
@@ -124,6 +118,22 @@ fn frame_liveness_debug_enabled() -> bool {
 fn output_render_debug_enabled() -> bool {
     std::env::var_os("SHOJI_OUTPUT_RENDER_DEBUG")
         .is_some_and(|value| value != "0" && !value.is_empty())
+}
+
+/// An output with `directScanout: false` composites every frame: no client buffer goes onto
+/// the primary or an overlay plane. The cursor plane stays. A tearing window still gets an
+/// async flip, of the composited buffer.
+fn with_direct_scanout_setting(
+    flags: FrameFlags,
+    config: Option<&crate::config::RuntimeOutputConfig>,
+) -> FrameFlags {
+    if config.and_then(|config| config.direct_scanout) == Some(false) {
+        flags
+            .difference(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY)
+            .difference(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT)
+    } else {
+        flags
+    }
 }
 
 fn overlay_planes_disabled() -> bool {
@@ -308,9 +318,7 @@ fn sanitize_next_frame_target(
     }
 }
 
-pub(super) fn error_chain_has_permission_denied(
-    error: &(dyn std::error::Error + 'static),
-) -> bool {
+pub(super) fn error_chain_has_permission_denied(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {
         if error
@@ -330,22 +338,15 @@ pub(super) fn error_chain_has_permission_denied(
 /// topology changed during sleep — and the surface should be rebuilt rather
 /// than treated as a fatal render failure.
 fn error_chain_has_drm_test_failed(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(
-        error,
-    );
-    while let Some(
-        error,
-    ) = current {
+    let mut current = Some(error);
+    while let Some(error) = current {
         if matches!(
             error.downcast_ref::<DrmError>(),
-            Some(
-                DrmError::TestFailed(_),
-            )
+            Some(DrmError::TestFailed(_),)
         ) {
             return true;
         }
-        current = error
-            .source();
+        current = error.source();
     }
     false
 }
@@ -501,6 +502,43 @@ type GbmDrmOutput = DrmOutput<
     Option<smithay::desktop::utils::OutputPresentationFeedback>,
     DrmDeviceFd,
 >;
+
+mod headless;
+pub(crate) use headless::{attach_headless_output, detach_headless_output};
+
+/// Where a surface's frames go: a connector's CRTC, or nowhere for an output
+/// with no connector (see [`crate::headless_output`]).
+enum SurfaceTarget {
+    Drm(GbmDrmOutput),
+    Headless(headless::HeadlessTarget),
+}
+
+impl SurfaceTarget {
+    /// The presentation feedback of the frame that just completed.
+    fn frame_submitted(&mut self) -> Option<smithay::desktop::utils::OutputPresentationFeedback> {
+        match self {
+            Self::Drm(drm_output) => drm_output.frame_submitted().ok().flatten().flatten(),
+            Self::Headless(headless) => headless.frame_submitted(),
+        }
+    }
+
+    fn reset_buffers(&mut self) {
+        match self {
+            Self::Drm(drm_output) => drm_output.reset_buffers(),
+            Self::Headless(headless) => headless.reset_buffers(),
+        }
+    }
+
+    fn update_cursor_position(
+        &mut self,
+        location: Point<i32, Physical>,
+    ) -> Result<CursorMoveOutcome, Box<dyn std::error::Error>> {
+        match self {
+            Self::Drm(drm_output) => Ok(drm_output.update_cursor_position(location, None)?),
+            Self::Headless(_) => Ok(CursorMoveOutcome::NotApplicable),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct TitlebarFillFrameState {
@@ -815,7 +853,9 @@ pub(crate) fn fullscreen_scanout_window(
         None
     };
     if closing_snapshot_count != 0 {
-        return reject("closing-snapshot", &|| format!("closing snapshots on output: {closing_snapshot_count}"));
+        return reject("closing-snapshot", &|| {
+            format!("closing snapshots on output: {closing_snapshot_count}")
+        });
     }
     // Topmost window that actually renders on this output. If that is not
     // the fullscreen window (e.g. a floating window stacked above it), the
@@ -842,8 +882,8 @@ pub(crate) fn fullscreen_scanout_window(
                 smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
                     if let Some(data) = states
                         .data_map
-                        .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                    {
+                        .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>(
+                    ) {
                         let data = data.lock().unwrap();
                         title = data.title.clone();
                         app_id = data.app_id.clone();
@@ -857,7 +897,9 @@ pub(crate) fn fullscreen_scanout_window(
             .unwrap_or_else(|| "<no toplevel>".to_string())
     };
     let Some(toplevel) = window.toplevel() else {
-        return reject("no-toplevel", &|| format!("topmost window has no xdg toplevel: {}", describe(window)));
+        return reject("no-toplevel", &|| {
+            format!("topmost window has no xdg toplevel: {}", describe(window))
+        });
     };
     let (fullscreen, pending_fullscreen) = {
         let committed = toplevel.with_committed_state(|state| {
@@ -876,7 +918,11 @@ pub(crate) fn fullscreen_scanout_window(
     };
     if !fullscreen {
         return reject(
-            if pending_fullscreen { "not-committed" } else { "not-fullscreen" },
+            if pending_fullscreen {
+                "not-committed"
+            } else {
+                "not-fullscreen"
+            },
             &|| format!(
                 "topmost window not committed fullscreen (pending_fullscreen={pending_fullscreen}): {}",
                 describe(window)
@@ -887,7 +933,9 @@ pub(crate) fn fullscreen_scanout_window(
     // fullscreen transition (configure sent, buffer not resized yet) the
     // normal pipeline keeps rendering the scene below.
     let Some(geometry) = space.element_geometry(window) else {
-        return reject("no-geometry", &|| format!("fullscreen window has no geometry: {}", describe(window)));
+        return reject("no-geometry", &|| {
+            format!("fullscreen window has no geometry: {}", describe(window))
+        });
     };
     if geometry.intersection(output_geo) != Some(output_geo) {
         // Everything that feeds the space geometry, so a stuck offset can be
@@ -1041,7 +1089,6 @@ pub(crate) fn closing_snapshots_on_output(
         .count()
 }
 
-
 /// Latency diagnostic (`SHOJI_LATENCY_TRACE=1`): a pointer input that has been rendered
 /// into a frame and committed, waiting for the page flip that will show it.
 #[derive(Debug, Clone, Copy)]
@@ -1066,9 +1113,24 @@ struct DeferredSubmit {
     frame_target: Duration,
 }
 
+/// A cross-GPU frame on its way from the render GPU to the output's (see
+/// `finish_cross_gpu_frame`).
+struct CrossGpuStaging {
+    generation: u64,
+    /// The frame is the `ahead_submit` one; otherwise it is the `deferred_submit` one, of
+    /// `deferred_generation`.
+    ahead: bool,
+    deferred_generation: u64,
+    clear_color: Color32F,
+    frame_flags: FrameFlags,
+    /// For an ahead frame: the flip it waited for completed before the frame was staged, so
+    /// `frame_finish` left its submission (with this `redraw_needed`) to the staging.
+    flip_done: Option<bool>,
+}
+
 struct SurfaceData {
     output: Output,
-    drm_output: GbmDrmOutput,
+    target: SurfaceTarget,
     available_modes: Vec<smithay::reexports::drm::control::Mode>,
     blink_damage_tracker: OutputDamageTracker,
     frame_pending: bool,
@@ -1115,6 +1177,9 @@ struct SurfaceData {
     /// client commit must not be parked behind the estimated-vblank timer (see
     /// `queue_tty_redraws`).
     tearing_active: bool,
+    /// Whether the flip in flight is an async (tearing) one. Its completion event carries
+    /// the timestamp of the vblank before it, not the moment it reached the screen.
+    async_flip_in_flight: bool,
     /// Whether the last real render assigned the cursor to the DRM cursor
     /// plane. Gates the cursor fast path: a position-only plane commit is
     /// meaningless while the cursor is composited into the primary plane.
@@ -1158,6 +1223,10 @@ struct SurfaceData {
     /// Miss-window state (see [`CURSOR_MARGIN_WINDOW_COMMITS`]).
     cursor_margin_window_commits: u16,
     cursor_margin_window_misses: u8,
+    /// Variable refresh rate is on (`sync_output_vrr`). The panel then shows a frame as
+    /// soon as it is committed, but no sooner than a refresh period after the previous one
+    /// (see [`commit_deadline`]).
+    vrr: bool,
     /// A rendered frame held back until the commit deadline (see
     /// [`DeferredSubmit`]). While this is `Some`, `frame_pending` and
     /// `WaitingForVBlank` are already set as if the frame had been committed,
@@ -1175,6 +1244,10 @@ struct SurfaceData {
     /// An ahead render already ran for the flip in flight (it may have had no damage);
     /// another one waits for the flip, so a burst of redraw requests does not re-render.
     ahead_attempted: bool,
+    /// A cross-GPU frame (the `deferred_submit` or the `ahead_submit` one) that is not staged
+    /// in the `DrmCompositor` yet: the render GPU is still working on it.
+    cross_gpu_staging: Option<CrossGpuStaging>,
+    cross_gpu_staging_generation: u64,
     /// The vblank the newest submitted (or held) frame was rendered for; an ahead frame
     /// targets the vblank after it. `None` while what is in flight is not a rendered
     /// frame (a cursor-only commit) or nothing is.
@@ -1205,51 +1278,468 @@ struct SurfaceData {
 /// layout every GPU can import (NVIDIA as an external-only texture). It is also why all of the
 /// effect and snapshot machinery keeps running on a single renderer.
 struct CrossGpuTarget {
-    swapchain: smithay::backend::allocator::Swapchain<GbmAllocator<DrmDeviceFd>>,
+    buffers: CrossGpuBuffers,
     size: Size<i32, Buffer>,
     damage_tracker: OutputDamageTracker,
-    /// The buffer on screen (or about to be). Holding the slot keeps the swapchain from
-    /// handing it out for rendering while the secondary GPU may still read it.
-    current: Option<smithay::backend::allocator::Slot<smithay::backend::allocator::gbm::GbmBuffer>>,
     id: Id,
-    /// Bumped whenever `current` changes, which is all the damage the output's GPU needs.
+    /// Bumped whenever the buffer on screen changes, which is all the damage the output's GPU
+    /// needs.
     commit: CommitCounter,
+    /// How the output's GPU waits for the render GPU was logged.
+    wait_logged: bool,
+}
+
+/// Where the render GPU puts the LINEAR frames.
+enum CrossGpuBuffers {
+    /// LINEAR dmabufs the render GPU renders into directly.
+    Swapchain {
+        swapchain: smithay::backend::allocator::Swapchain<GbmAllocator<DrmDeviceFd>>,
+        /// The buffer on screen (or about to be). Holding the slot keeps the swapchain from
+        /// handing it out for rendering while the secondary GPU may still read it.
+        current:
+            Option<smithay::backend::allocator::Slot<smithay::backend::allocator::gbm::GbmBuffer>>,
+    },
+    /// A render GPU that cannot render into LINEAR dmabufs (NVIDIA: LINEAR is external-only
+    /// there) renders into a LINEAR GBM window surface instead; see `LinearWindowTarget`.
+    Window(LinearWindowTarget),
 }
 
 impl CrossGpuTarget {
-    fn new(gbm: &Device<DrmDeviceFd>, output: &Output) -> Self {
+    fn new(gbm: &Device<DrmDeviceFd>, renderer: &GlesRenderer, output: &Output) -> Self {
         let size = output
             .current_mode()
             .map(|mode| Size::<i32, Buffer>::from((mode.size.w, mode.size.h)))
             .unwrap_or_else(|| Size::from((1, 1)));
+        let linear_renderable = renderer.egl_context().dmabuf_render_formats().contains(
+            &smithay::backend::allocator::Format {
+                code: Fourcc::Argb8888,
+                modifier: smithay::backend::allocator::Modifier::Linear,
+            },
+        );
+        let window = (!linear_renderable).then(|| {
+            LinearWindowTarget::new(gbm, renderer.egl_context().display(), size)
+                .inspect(|_| {
+                    info!(
+                        output = %output.name(),
+                        "the render gpu cannot render into LINEAR dmabufs; \
+                         rendering cross-gpu frames into a LINEAR gbm surface"
+                    )
+                })
+                .inspect_err(|error| {
+                    warn!(
+                        output = %output.name(),
+                        ?error,
+                        "the render gpu cannot render into LINEAR dmabufs, and no LINEAR gbm \
+                         surface could be made either; this output will stay dark"
+                    )
+                })
+                .ok()
+        });
+        let buffers = match window.flatten() {
+            Some(window) => CrossGpuBuffers::Window(window),
+            None => CrossGpuBuffers::Swapchain {
+                swapchain: smithay::backend::allocator::Swapchain::new(
+                    GbmAllocator::new(gbm.clone(), BufferObjectFlags::RENDERING),
+                    size.w as u32,
+                    size.h as u32,
+                    Fourcc::Argb8888,
+                    vec![smithay::backend::allocator::Modifier::Linear],
+                ),
+                current: None,
+            },
+        };
         Self {
-            swapchain: smithay::backend::allocator::Swapchain::new(
-                GbmAllocator::new(gbm.clone(), BufferObjectFlags::RENDERING),
-                size.w as u32,
-                size.h as u32,
-                Fourcc::Argb8888,
-                vec![smithay::backend::allocator::Modifier::Linear],
-            ),
+            buffers,
             size,
             damage_tracker: OutputDamageTracker::from_output(output),
-            current: None,
             id: Id::new(),
             commit: CommitCounter::default(),
+            wait_logged: false,
         }
     }
 
-    /// The swapchain contents predate whatever invalidated them (a mode change, power-off).
+    /// The buffer contents predate whatever invalidated them (a mode change, power-off).
     fn reset(&mut self, output: &Output) {
-        self.current = None;
-        self.swapchain.reset_buffers();
         self.damage_tracker = OutputDamageTracker::from_output(output);
-        if let Some(mode) = output.current_mode()
-            && (mode.size.w, mode.size.h) != (self.size.w, self.size.h)
-        {
+        let resized = output
+            .current_mode()
+            .filter(|mode| (mode.size.w, mode.size.h) != (self.size.w, self.size.h));
+        if let Some(mode) = resized {
             self.size = Size::from((mode.size.w, mode.size.h));
-            self.swapchain.resize(self.size.w as u32, self.size.h as u32);
+        }
+        match &mut self.buffers {
+            CrossGpuBuffers::Swapchain { swapchain, current } => {
+                *current = None;
+                swapchain.reset_buffers();
+                if resized.is_some() {
+                    swapchain.resize(self.size.w as u32, self.size.h as u32);
+                }
+            }
+            CrossGpuBuffers::Window(window) => {
+                window.settle();
+                window.current = None;
+                window.offscreen_age = 0;
+                if resized.is_some() {
+                    window.offscreen = None;
+                }
+                if resized.is_some()
+                    && let Err(error) = window.resize(self.size)
+                {
+                    warn!(output = %output.name(), ?error, "failed to resize the cross-gpu gbm surface");
+                }
+            }
         }
     }
+}
+
+/// A LINEAR GBM surface on the render GPU, rendered to as an EGL window.
+///
+/// The NVIDIA driver imports LINEAR dmabufs only as external textures, so it cannot render
+/// into one. Its EGL window surfaces on GBM can be LINEAR all the same: the driver renders in
+/// its own layout and copies the frame into the LINEAR buffer when it is swapped, the way its
+/// PRIME render offload hands frames to another GPU. That one copy is the least a frame has to
+/// go through to reach another GPU, and the compositing itself runs in the fast layout.
+///
+/// The frame is not rendered into the window directly, though. A window's buffer is laid out
+/// bottom row first, the other way up from a framebuffer object's, and the effects that read
+/// back the framebuffer they render into expect the latter. So the frame is rendered into an
+/// offscreen texture, as on every other path, and that texture is drawn into the window turned
+/// over (a copy within the render GPU's memory).
+struct LinearWindowTarget {
+    /// What the frame is rendered into; `None` until the first frame and after a resize.
+    offscreen: Option<GlesTexture>,
+    /// The damage tracker's buffer age of `offscreen`: 1 once it holds the previous frame.
+    offscreen_age: usize,
+    /// A frame was swapped and its buffer not locked yet (`lock_front`). Locking waits for
+    /// the render GPU to finish the frame, so it waits until the frame's fence is reached.
+    swapped: bool,
+    // Dropped in this order: buffers go back to the surface before it goes.
+    /// The frame on screen (or about to be), locked so the surface does not render into it.
+    current: Option<(usize, smithay::backend::allocator::gbm::GbmBuffer)>,
+    /// The surface's buffers exported once each (by `gbm_bo` pointer): the output's GPU
+    /// caches its imports by dmabuf identity.
+    dmabufs: HashMap<usize, smithay::backend::allocator::dmabuf::Dmabuf>,
+    egl_surface: smithay::backend::egl::EGLSurface,
+    gbm_surface: std::sync::Arc<smithay::reexports::gbm::Surface<()>>,
+    gbm: Device<DrmDeviceFd>,
+    display: EGLDisplay,
+}
+
+/// The GBM surface as an EGL native window.
+struct LinearGbmWindow(std::sync::Arc<smithay::reexports::gbm::Surface<()>>);
+
+// `EGLSurface` is `Send` and asks the same of what backs it; the surface is only ever used
+// on the main thread.
+unsafe impl Send for LinearGbmWindow {}
+
+unsafe impl smithay::backend::egl::native::EGLNativeSurface for LinearGbmWindow {
+    unsafe fn create(
+        &self,
+        display: &std::sync::Arc<smithay::backend::egl::display::EGLDisplayHandle>,
+        config_id: smithay::backend::egl::ffi::egl::types::EGLConfig,
+    ) -> Result<*const std::ffi::c_void, smithay::backend::egl::EGLError> {
+        use smithay::{backend::egl::ffi::egl, reexports::gbm::AsRaw};
+        let attributes = [egl::NONE as egl::types::EGLint];
+        let surface = unsafe {
+            egl::CreatePlatformWindowSurfaceEXT(
+                display.handle,
+                config_id,
+                self.0.as_raw() as *mut _,
+                attributes.as_ptr(),
+            )
+        };
+        if surface == egl::NO_SURFACE {
+            return Err(smithay::backend::egl::EGLError::from(
+                unsafe { egl::GetError() } as u32,
+            ));
+        }
+        Ok(surface)
+    }
+
+    fn identifier(&self) -> Option<String> {
+        Some("cross-gpu LINEAR gbm surface".into())
+    }
+}
+
+impl LinearWindowTarget {
+    fn new(
+        gbm: &Device<DrmDeviceFd>,
+        display: &EGLDisplay,
+        size: Size<i32, Buffer>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (gbm_surface, egl_surface) = Self::create_surface(gbm, display, size)?;
+        Ok(Self {
+            offscreen: None,
+            offscreen_age: 0,
+            swapped: false,
+            current: None,
+            dmabufs: HashMap::new(),
+            egl_surface,
+            gbm_surface,
+            gbm: gbm.clone(),
+            display: display.clone(),
+        })
+    }
+
+    fn create_surface(
+        gbm: &Device<DrmDeviceFd>,
+        display: &EGLDisplay,
+        size: Size<i32, Buffer>,
+    ) -> Result<
+        (
+            std::sync::Arc<smithay::reexports::gbm::Surface<()>>,
+            smithay::backend::egl::EGLSurface,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let gbm_surface = std::sync::Arc::new(gbm.create_surface_with_modifiers2::<()>(
+            size.w.max(1) as u32,
+            size.h.max(1) as u32,
+            Format::Argb8888,
+            [smithay::backend::allocator::Modifier::Linear].into_iter(),
+            BufferObjectFlags::RENDERING,
+        )?);
+        let config = argb8888_window_config(display)?;
+        let pixel_format = smithay::backend::egl::display::PixelFormat {
+            hardware_accelerated: true,
+            color_bits: 24,
+            alpha_bits: 8,
+            depth_bits: 0,
+            stencil_bits: 0,
+            stereoscopy: false,
+            multisampling: None,
+            srgb: false,
+        };
+        let egl_surface = unsafe {
+            smithay::backend::egl::EGLSurface::new(
+                display,
+                pixel_format,
+                config,
+                LinearGbmWindow(gbm_surface.clone()),
+            )?
+        };
+        Ok((gbm_surface, egl_surface))
+    }
+
+    fn resize(&mut self, size: Size<i32, Buffer>) -> Result<(), Box<dyn std::error::Error>> {
+        self.settle();
+        self.current = None;
+        self.dmabufs.clear();
+        let (gbm_surface, egl_surface) = Self::create_surface(&self.gbm, &self.display, size)?;
+        self.egl_surface = egl_surface;
+        self.gbm_surface = gbm_surface;
+        Ok(())
+    }
+
+    /// The texture to render the frame into, made for `size` when there is none.
+    fn offscreen(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        size: Size<i32, Buffer>,
+    ) -> Result<GlesTexture, Box<dyn std::error::Error>> {
+        if let Some(texture) = &self.offscreen {
+            return Ok(texture.clone());
+        }
+        let texture = Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, size)?;
+        self.offscreen = Some(texture.clone());
+        self.offscreen_age = 0;
+        Ok(texture)
+    }
+
+    /// Draw `offscreen` into the EGL surface and swap it into a LINEAR buffer. The returned
+    /// sync point is reached once that buffer holds the frame; `lock_front` then makes it
+    /// `current`.
+    fn swap(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        size: Size<i32, Buffer>,
+    ) -> Result<smithay::backend::renderer::sync::SyncPoint, Box<dyn std::error::Error>> {
+        use smithay::backend::{
+            egl::fence::EGLFence,
+            renderer::{Frame as _, sync::SyncPoint},
+        };
+        let texture = self
+            .offscreen
+            .clone()
+            .ok_or("no cross-gpu frame to present")?;
+        // Every swap is locked exactly once (GBM's rule).
+        self.lock_front()?;
+        unsafe {
+            renderer
+                .egl_context()
+                .make_current_with_surface(&self.egl_surface)?;
+        }
+        draw_to_back_buffer()?;
+        {
+            let output_size = Size::<i32, Physical>::from((size.w, size.h));
+            let whole = Rectangle::from_size(output_size);
+            let mut framebuffer = renderer.bind(&mut self.egl_surface)?;
+            // Turned over: the window's rows run the other way from the texture's.
+            let mut frame =
+                renderer.render(&mut framebuffer, output_size, Transform::Flipped180)?;
+            // Opaque, so nothing of what the window buffer held before blends in.
+            frame.render_texture_from_to(
+                &texture,
+                Rectangle::from_size(size.to_f64()),
+                whole,
+                &[whole],
+                &[whole],
+                Transform::Normal,
+                1.0,
+                None,
+                &[],
+            )?;
+            let _ = frame.finish()?;
+        }
+        unsafe {
+            renderer
+                .egl_context()
+                .make_current_with_surface(&self.egl_surface)?;
+        }
+        self.egl_surface.swap_buffers(None)?;
+        // The copy into the LINEAR buffer happens at the swap, so the fence goes after it.
+        let sync = match EGLFence::create(renderer.egl_context().display()) {
+            Ok(fence) => {
+                renderer.with_context(|gl| unsafe { gl.Flush() })?;
+                SyncPoint::from(fence)
+            }
+            Err(_) => {
+                renderer.with_context(|gl| unsafe { gl.Finish() })?;
+                SyncPoint::signaled()
+            }
+        };
+        self.swapped = true;
+        Ok(sync)
+    }
+
+    /// Make the buffer of the last swap `current`. This blocks until the render GPU has
+    /// finished the frame, so it is called once the frame's fence is reached.
+    fn lock_front(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::{
+            backend::allocator::{dmabuf::AsDmabuf, gbm::GbmBuffer},
+            reexports::gbm::AsRaw,
+        };
+        if !std::mem::take(&mut self.swapped) {
+            return Ok(());
+        }
+        let bo = unsafe { self.gbm_surface.lock_front_buffer() }
+            .map_err(|_| "failed to lock the cross-gpu gbm surface's front buffer")?;
+        let key = bo.as_raw() as usize;
+        let buffer = GbmBuffer::from_bo(bo, false);
+        if !self.dmabufs.contains_key(&key) {
+            self.dmabufs.insert(key, buffer.export()?);
+        }
+        // The previous frame's buffer goes back to the surface here.
+        self.current = Some((key, buffer));
+        Ok(())
+    }
+
+    /// Lock a swap nothing is going to take on any more (its frame was dropped), so the
+    /// surface can be swapped or destroyed again.
+    fn settle(&mut self) {
+        if let Err(error) = self.lock_front() {
+            warn!(?error, "failed to settle the cross-gpu gbm surface");
+        }
+    }
+
+    fn current_dmabuf(&self) -> Option<smithay::backend::allocator::dmabuf::Dmabuf> {
+        let (key, _) = self.current.as_ref()?;
+        self.dmabufs.get(key).cloned()
+    }
+}
+
+/// Point the current context's drawing at the back buffer of the window it is current with.
+///
+/// The renderer's context is made current without a surface first, which leaves the default
+/// framebuffer's draw buffer at `GL_NONE`; the NVIDIA driver keeps it there once a window is
+/// current, and everything drawn into the window is dropped.
+fn draw_to_back_buffer() -> Result<(), Box<dyn std::error::Error>> {
+    const GL_FRAMEBUFFER: u32 = 0x8D40;
+    const GL_BACK: u32 = 0x0405;
+    type BindFramebuffer = unsafe extern "system" fn(u32, u32);
+    type DrawBuffers = unsafe extern "system" fn(i32, *const u32);
+    type ReadBuffer = unsafe extern "system" fn(u32);
+    static FUNCTIONS: OnceLock<Option<(usize, usize, usize)>> = OnceLock::new();
+    let functions = FUNCTIONS.get_or_init(|| {
+        let load = |name: &str| {
+            let name = std::ffi::CString::new(name).ok()?;
+            let function =
+                unsafe { smithay::backend::egl::ffi::egl::GetProcAddress(name.as_ptr()) };
+            (!function.is_null()).then_some(function as usize)
+        };
+        Some((
+            load("glBindFramebuffer")?,
+            load("glDrawBuffers")?,
+            load("glReadBuffer")?,
+        ))
+    });
+    let &Some((bind_framebuffer, draw_buffers, read_buffer)) = functions else {
+        return Err("glDrawBuffers is not available".into());
+    };
+    unsafe {
+        let bind_framebuffer: BindFramebuffer = std::mem::transmute(bind_framebuffer);
+        let draw_buffers: DrawBuffers = std::mem::transmute(draw_buffers);
+        let read_buffer: ReadBuffer = std::mem::transmute(read_buffer);
+        // The draw buffer is state of the framebuffer bound, so the window's goes first.
+        bind_framebuffer(GL_FRAMEBUFFER, 0);
+        draw_buffers(1, &GL_BACK);
+        read_buffer(GL_BACK);
+    }
+    Ok(())
+}
+
+/// An EGL config for windows of ARGB8888 GBM surfaces. The renderer's context has no config
+/// (`EGL_KHR_no_config_context`), so any config of a matching format works with it.
+fn argb8888_window_config(
+    display: &EGLDisplay,
+) -> Result<smithay::backend::egl::ffi::egl::types::EGLConfig, Box<dyn std::error::Error>> {
+    use smithay::backend::egl::ffi::egl;
+    let handle = display.get_display_handle();
+    let attributes = [
+        egl::SURFACE_TYPE as egl::types::EGLint,
+        egl::WINDOW_BIT as egl::types::EGLint,
+        egl::RENDERABLE_TYPE as egl::types::EGLint,
+        egl::OPENGL_ES3_BIT as egl::types::EGLint,
+        egl::RED_SIZE as egl::types::EGLint,
+        8,
+        egl::GREEN_SIZE as egl::types::EGLint,
+        8,
+        egl::BLUE_SIZE as egl::types::EGLint,
+        8,
+        egl::ALPHA_SIZE as egl::types::EGLint,
+        8,
+        egl::NONE as egl::types::EGLint,
+    ];
+    let mut configs: [egl::types::EGLConfig; 64] = [std::ptr::null(); 64];
+    let mut count = 0;
+    let chosen = unsafe {
+        egl::ChooseConfig(
+            handle.handle,
+            attributes.as_ptr(),
+            configs.as_mut_ptr(),
+            configs.len() as egl::types::EGLint,
+            &mut count,
+        )
+    };
+    if chosen == egl::FALSE {
+        return Err("eglChooseConfig failed".into());
+    }
+    configs[..count.max(0) as usize]
+        .iter()
+        .copied()
+        .find(|&config| {
+            let mut visual = 0;
+            let queried = unsafe {
+                egl::GetConfigAttrib(
+                    handle.handle,
+                    config,
+                    egl::NATIVE_VISUAL_ID as egl::types::EGLint,
+                    &mut visual,
+                )
+            };
+            queried != egl::FALSE && visual as u32 == Fourcc::Argb8888 as u32
+        })
+        .ok_or_else(|| "no EGL config for ARGB8888 windows".into())
 }
 
 fn cross_gpu_slot_dmabuf(
@@ -1327,8 +1817,66 @@ impl RenderElement<GlesRenderer> for CrossGpuFrameElement {
     }
 }
 
-/// The render GPU's half of `render_cross_gpu_frame`: the frame in a LINEAR buffer, and that
-/// buffer as an element for the output's GPU.
+/// `SHOJI_CROSS_GPU_CPU_WAIT` (set to anything): the CPU waits for each cross-GPU frame, as it always did
+/// before the output's GPU could wait on its own (a fallback, should a driver pair
+/// mishandle the other's fences).
+fn cross_gpu_cpu_wait_forced() -> bool {
+    crate::env_flag!("SHOJI_CROSS_GPU_CPU_WAIT")
+}
+
+/// Make the output's GPU wait for the render GPU to finish `sync`'s frame before it reads
+/// that frame.
+///
+/// With native fences on both sides (`EGL_ANDROID_native_fence_sync`) the render GPU's
+/// fence goes to the output's GPU as a sync file and the wait is queued there: the CPU moves
+/// right on, so rendering ahead (`COMPOSITOR.rendering.framePacing = "throughput"`) still
+/// overlaps one frame's GPU work with the next frame's CPU work, and the event loop (input,
+/// the other outputs) is not held up by the render GPU. Without them the CPU blocks until
+/// the frame is done; smithay's `Renderer::wait` also ends there when importing fails.
+fn wait_for_render_gpu(
+    wait_logged: &mut bool,
+    scanout_renderer: &mut GlesRenderer,
+    sync: &smithay::backend::renderer::sync::SyncPoint,
+    output: &Output,
+) {
+    let gpu_wait = !cross_gpu_cpu_wait_forced()
+        && sync.is_exportable()
+        && smithay::backend::egl::fence::EGLFence::supports_importing(
+            scanout_renderer.egl_context().display(),
+        );
+    if !*wait_logged && !sync.is_reached() {
+        *wait_logged = true;
+        info!(
+            output = %output.name(),
+            gpu_wait,
+            "cross-gpu frames: {}",
+            if gpu_wait {
+                "the output's gpu waits for the render gpu's fence"
+            } else {
+                "the cpu waits for the render gpu (no fence the output's gpu can import)"
+            }
+        );
+    }
+    if gpu_wait {
+        if let Err(error) = scanout_renderer.wait(sync) {
+            warn!(output = %output.name(), ?error, "cross-gpu fence wait failed; waiting on the cpu");
+            let _ = sync.wait();
+        }
+    } else {
+        let _ = sync.wait();
+    }
+}
+
+/// The render GPU's half of a cross-GPU frame.
+enum CrossGpuFrame {
+    /// The frame is ready for the output's GPU (see `CrossGpuTarget::frame_element`).
+    Ready,
+    /// The render GPU is still working on it: the output's GPU takes it on once this sync
+    /// point is reached (`finish_cross_gpu_frame`), without the CPU waiting for it.
+    Pending(smithay::backend::renderer::sync::SyncPoint),
+}
+
+/// The render GPU's half of `render_cross_gpu_frame`: the frame in a LINEAR buffer.
 fn prepare_cross_gpu_frame<E: RenderElement<GlesRenderer>>(
     target: &mut CrossGpuTarget,
     renderer: &mut GlesRenderer,
@@ -1336,103 +1884,133 @@ fn prepare_cross_gpu_frame<E: RenderElement<GlesRenderer>>(
     output: &Output,
     elements: &[E],
     clear_color: Color32F,
-) -> Result<(CrossGpuFrameElement, RenderElementStates), Box<dyn std::error::Error>> {
+) -> Result<(CrossGpuFrame, RenderElementStates), Box<dyn std::error::Error>> {
     if output
         .current_mode()
         .is_some_and(|mode| (mode.size.w, mode.size.h) != (target.size.w, target.size.h))
     {
         target.reset(output);
     }
-    let slot = target
-        .swapchain
-        .acquire()?
-        .ok_or("no free buffer to render the cross-gpu frame into")?;
-    let mut dmabuf = cross_gpu_slot_dmabuf(&slot)?;
-    let (changed, sync, states) = {
-        let mut framebuffer = renderer.bind(&mut dmabuf)?;
-        let rendered = target.damage_tracker.render_output(
-            renderer,
-            &mut framebuffer,
-            slot.age() as usize,
-            elements,
-            clear_color,
-        )?;
-        let changed = rendered.damage.is_some_and(|damage| !damage.is_empty());
-        (changed, rendered.sync, rendered.states)
-    };
-    if changed || target.current.is_none() {
-        // The secondary GPU takes no part in the render GPU's implicit sync: wait here.
-        let _ = sync.wait();
-        target.swapchain.submitted(&slot);
-        target.commit.increment();
-        target.current = Some(slot);
+    match &mut target.buffers {
+        CrossGpuBuffers::Swapchain { swapchain, current } => {
+            let slot = swapchain
+                .acquire()?
+                .ok_or("no free buffer to render the cross-gpu frame into")?;
+            let mut dmabuf = cross_gpu_slot_dmabuf(&slot)?;
+            let (changed, sync, states) = {
+                let mut framebuffer = renderer.bind(&mut dmabuf)?;
+                let rendered = target.damage_tracker.render_output(
+                    renderer,
+                    &mut framebuffer,
+                    slot.age() as usize,
+                    elements,
+                    clear_color,
+                )?;
+                let changed = rendered.damage.is_some_and(|damage| !damage.is_empty());
+                (changed, rendered.sync, rendered.states)
+            };
+            if changed || current.is_none() {
+                // The secondary GPU takes no part in the render GPU's implicit sync, so it is
+                // told explicitly to wait for this frame.
+                wait_for_render_gpu(&mut target.wait_logged, scanout_renderer, &sync, output);
+                swapchain.submitted(&slot);
+                target.commit.increment();
+                *current = Some(slot);
+            }
+            Ok((CrossGpuFrame::Ready, states))
+        }
+        CrossGpuBuffers::Window(window) => {
+            // A swap whose frame was dropped is locked first (this may wait for it).
+            window.settle();
+            if !window.gbm_surface.has_free_buffers() {
+                return Err("no free buffer to render the cross-gpu frame into".into());
+            }
+            let mut offscreen = window.offscreen(renderer, target.size)?;
+            let (changed, states) = {
+                let mut framebuffer = renderer.bind(&mut offscreen)?;
+                let rendered = target.damage_tracker.render_output(
+                    renderer,
+                    &mut framebuffer,
+                    window.offscreen_age,
+                    elements,
+                    clear_color,
+                )?;
+                let changed = rendered.damage.is_some_and(|damage| !damage.is_empty());
+                (changed, rendered.states)
+            };
+            window.offscreen_age = 1;
+            if !changed && window.current.is_some() {
+                return Ok((CrossGpuFrame::Ready, states));
+            }
+            let sync = window.swap(renderer, target.size)?;
+            target.commit.increment();
+            if !target.wait_logged {
+                target.wait_logged = true;
+                info!(
+                    output = %output.name(),
+                    exportable = sync.is_exportable(),
+                    "cross-gpu frames: the output's gpu takes each frame on once the render \
+                     gpu's fence is reached"
+                );
+            }
+            Ok((CrossGpuFrame::Pending(sync), states))
+        }
     }
-    let current = target.current.as_ref().expect("cross-gpu buffer was just set");
-    let texture = scanout_renderer.import_dmabuf(&cross_gpu_slot_dmabuf(current)?, None)?;
-    let transform = output.current_transform();
-    let element = CrossGpuFrameElement {
-        texture: TextureRenderElement::from_static_texture(
-            target.id.clone(),
-            scanout_renderer.context_id(),
-            (0.0, 0.0),
-            texture,
-            1,
-            transform,
-            None,
-            None,
-            None,
-            None,
-            Kind::Unspecified,
-        ),
-        commit: target.commit,
-        size: transform
-            .transform_size(target.size)
-            .to_logical(1, Transform::Normal)
-            .to_physical(1),
-    };
-    Ok((element, states))
 }
 
-/// Render `elements` for a `CrossGpuTarget` output: on `renderer` (the render GPU) into the
-/// target's LINEAR buffer, then on `scanout_renderer` (the output's GPU) from that buffer
-/// into the output's framebuffer.
-#[allow(clippy::too_many_arguments)]
-fn render_cross_gpu_frame<E: RenderElement<GlesRenderer>>(
+impl CrossGpuTarget {
+    /// The frame in the LINEAR buffer on screen, as an element for the output's GPU. A frame
+    /// that was `Pending` must have reached its sync point.
+    fn frame_element(
+        &mut self,
+        scanout_renderer: &mut GlesRenderer,
+        output: &Output,
+    ) -> Result<CrossGpuFrameElement, Box<dyn std::error::Error>> {
+        let dmabuf = match &mut self.buffers {
+            CrossGpuBuffers::Swapchain { current, .. } => {
+                cross_gpu_slot_dmabuf(current.as_ref().ok_or("no cross-gpu frame yet")?)?
+            }
+            CrossGpuBuffers::Window(window) => {
+                window.lock_front()?;
+                window.current_dmabuf().ok_or("no cross-gpu frame yet")?
+            }
+        };
+        let texture = scanout_renderer.import_dmabuf(&dmabuf, None)?;
+        let transform = output.current_transform();
+        Ok(CrossGpuFrameElement {
+            texture: TextureRenderElement::from_static_texture(
+                self.id.clone(),
+                scanout_renderer.context_id(),
+                (0.0, 0.0),
+                texture,
+                1,
+                transform,
+                None,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ),
+            commit: self.commit,
+            size: transform
+                .transform_size(self.size)
+                .to_logical(1, Transform::Normal)
+                .to_physical(1),
+        })
+    }
+}
+
+/// The output's GPU's half of a cross-GPU frame: stage the frame in the output's
+/// `DrmCompositor`. Returns whether the frame is empty.
+fn stage_cross_gpu_frame(
     target: &mut CrossGpuTarget,
-    renderer: &mut GlesRenderer,
     scanout_renderer: &mut GlesRenderer,
     drm_output: &mut GbmDrmOutput,
     output: &Output,
-    elements: &[E],
     clear_color: Color32F,
     frame_flags: FrameFlags,
-) -> Result<TtyRenderFrameResult, Box<dyn std::error::Error>> {
-    let prepared = prepare_cross_gpu_frame(
-        target,
-        renderer,
-        scanout_renderer,
-        output,
-        elements,
-        clear_color,
-    );
-    let (element, states) = match prepared {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            // A frame lost, not the session: nothing went to the kernel yet.
-            warn!(output = %output.name(), ?err, "failed to render the cross-gpu frame");
-            return Ok(TtyRenderFrameResult {
-                is_empty: true,
-                primary_scanout: false,
-                primary_plane_kind: "cross-gpu",
-                overlay_plane_count: 0,
-                overlay_details: Vec::new(),
-                cursor_plane_assigned: false,
-                states: RenderElementStates {
-                    states: Default::default(),
-                },
-            });
-        }
-    };
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let element = target.frame_element(scanout_renderer, output)?;
     // The cursor is in the frame already; nothing of a client can go on a plane of this GPU.
     let frame_flags = frame_flags
         .difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
@@ -1444,17 +2022,140 @@ fn render_cross_gpu_frame<E: RenderElement<GlesRenderer>>(
     {
         let _ = element.sync.wait();
     }
-    Ok(TtyRenderFrameResult {
-        is_empty: result.is_empty,
+    Ok(result.is_empty)
+}
+
+/// Render `elements` for a `CrossGpuTarget` output: on `renderer` (the render GPU) into the
+/// target's LINEAR buffer, then on `scanout_renderer` (the output's GPU) from that buffer
+/// into the output's framebuffer. When the render GPU's half is still running, the second
+/// half is left to `finish_cross_gpu_frame` (`cross_gpu_pending`).
+#[allow(clippy::too_many_arguments)]
+fn render_cross_gpu_frame<E: RenderElement<GlesRenderer>>(
+    target: &mut CrossGpuTarget,
+    renderer: &mut GlesRenderer,
+    scanout_renderer: &mut GlesRenderer,
+    drm_output: &mut GbmDrmOutput,
+    output: &Output,
+    elements: &[E],
+    clear_color: Color32F,
+    frame_flags: FrameFlags,
+) -> Result<TtyRenderFrameResult, Box<dyn std::error::Error>> {
+    let mut result = TtyRenderFrameResult {
+        is_empty: true,
         primary_scanout: false,
         primary_plane_kind: "cross-gpu",
         overlay_plane_count: 0,
         overlay_details: Vec::new(),
         cursor_plane_assigned: false,
-        // The client elements' states (for presentation feedback and dmabuf feedback) come
-        // from the render GPU's pass; this GPU only saw the one texture.
-        states,
-    })
+        states: RenderElementStates {
+            states: Default::default(),
+        },
+        cross_gpu_pending: None,
+    };
+    let prepared = prepare_cross_gpu_frame(
+        target,
+        renderer,
+        scanout_renderer,
+        output,
+        elements,
+        clear_color,
+    );
+    let (frame, states) = match prepared {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            // A frame lost, not the session: nothing went to the kernel yet.
+            warn!(output = %output.name(), ?err, "failed to render the cross-gpu frame");
+            return Ok(result);
+        }
+    };
+    // The client elements' states (for presentation feedback and dmabuf feedback) come from
+    // the render GPU's pass; the output's GPU only sees the one texture.
+    result.states = states;
+    match frame {
+        CrossGpuFrame::Ready => {
+            result.is_empty = stage_cross_gpu_frame(
+                target,
+                scanout_renderer,
+                drm_output,
+                output,
+                clear_color,
+                frame_flags,
+            )?;
+        }
+        CrossGpuFrame::Pending(sync) => {
+            result.is_empty = false;
+            result.cross_gpu_pending = Some(sync);
+        }
+    }
+    Ok(result)
+}
+
+impl SurfaceData {
+    fn new(
+        output: Output,
+        target: SurfaceTarget,
+        available_modes: Vec<smithay::reexports::drm::control::Mode>,
+        dmabuf_feedback: SurfaceDmabufFeedback,
+        frame_duration: Duration,
+        supports_async_flip: bool,
+        cross_gpu: Option<CrossGpuTarget>,
+    ) -> Self {
+        Self {
+            output: output.clone(),
+            target,
+            available_modes,
+            blink_damage_tracker: OutputDamageTracker::from_output(&output),
+            frame_pending: false,
+            latency_in_flight: None,
+            queued_at: None,
+            queued_cpu_duration: Duration::ZERO,
+            skipped_while_pending_count: 0,
+            last_decoration_refresh_at: None,
+            held_client_buffers: Vec::new(),
+            frame_callback_timer_armed: false,
+            frame_callback_timer_generation: 0,
+            commit_timing_timer_armed: false,
+            commit_timing_timer_generation: 0,
+            frame_callback_sequence: 0,
+            redraw_state: TtyRedrawState::Idle,
+            frame_duration,
+            next_frame_target: None,
+            vblank_observations: std::collections::VecDeque::with_capacity(VBLANK_GRID_HISTORY),
+            last_grid_frame_target: None,
+            estimated_render_duration: Duration::from_millis(4),
+            last_presented_at: None,
+            last_frame_callback_at: None,
+            supports_async_flip,
+            tearing_active: false,
+            async_flip_in_flight: false,
+            cursor_on_plane: false,
+            last_cursor_hotspot: Point::default(),
+            cursor_move_pending: false,
+            cursor_commit_timer_armed: false,
+            cursor_commit_timer_generation: 0,
+            vblank_timestamp_lead: Duration::ZERO,
+            cursor_commit_margin: CURSOR_MARGIN_INITIAL,
+            cursor_commit_predicted_vblank: None,
+            cursor_margin_period_basis: frame_duration,
+            cursor_margin_window_commits: 0,
+            cursor_margin_window_misses: 0,
+            vrr: false,
+            deferred_submit: None,
+            deferred_submit_generation: 0,
+            ahead_submit: None,
+            ahead_held_client_buffers: Vec::new(),
+            ahead_attempted: false,
+            cross_gpu_staging: None,
+            cross_gpu_staging_generation: 0,
+            in_flight_frame_target: None,
+            fullscreen_fast_path_active: false,
+            powered_off: false,
+            power_cleared: false,
+            power_generation: 0,
+            dmabuf_feedback,
+            cross_gpu,
+        }
+    }
 }
 
 struct SurfaceDmabufFeedback {
@@ -1499,11 +2200,7 @@ pub fn resume_tty_session(state: &mut ShojiWM) {
         }
         for (connector, crtc) in backend.drm_scanner.crtcs() {
             if backend.surfaces.contains_key(&crtc) {
-                crate::color::drm_metadata::reset_inherited_color_state(
-                    device,
-                    crtc,
-                    connector,
-                );
+                crate::color::drm_metadata::reset_inherited_color_state(device, crtc, connector);
                 // The HDR signaling (Colorspace, HDR_OUTPUT_METADATA, max bpc)
                 // is ours, but that master could have changed it too: a
                 // session in SDR clears it, and the PQ-encoded frames would
@@ -1539,11 +2236,7 @@ pub fn resume_tty_session(state: &mut ShojiWM) {
     // still worth keeping — it records which nodes were *known* to need this,
     // which is the difference between a handled race and a silent one.
     let deferred = std::mem::take(&mut state.pending_tty_device_changes);
-    let nodes: Vec<DrmNode> = state
-        .tty_backends
-        .keys()
-        .copied()
-        .collect();
+    let nodes: Vec<DrmNode> = state.tty_backends.keys().copied().collect();
     for node in nodes {
         if deferred.contains(&node) {
             info!(
@@ -1551,17 +2244,8 @@ pub fn resume_tty_session(state: &mut ShojiWM) {
                 "processing deferred drm device change after tty resume",
             );
         }
-        if let Err(
-            err,
-        ) = device_changed(
-            state,
-            node,
-        ) {
-            warn!(
-                ?node,
-                ?err,
-                "failed to rescan drm device after tty resume",
-            );
+        if let Err(err) = device_changed(state, node) {
+            warn!(?node, ?err, "failed to rescan drm device after tty resume",);
         }
     }
     // Connectors that lost their first modeset are invisible to the rescan
@@ -1611,9 +2295,10 @@ pub(crate) fn report_pending_effect_errors(state: &mut ShojiWM) {
     let Some(update) = crate::backend::shader_effect::take_effect_error_update() else {
         return;
     };
-    let showing_effect_error = state.config_error_report.as_ref().is_some_and(|report| {
-        matches!(report.kind, crate::config_error::ConfigErrorKind::Effect)
-    });
+    let showing_effect_error = state
+        .config_error_report
+        .as_ref()
+        .is_some_and(|report| matches!(report.kind, crate::config_error::ConfigErrorKind::Effect));
     match update {
         // Another kind of config error is on screen: it is the more fundamental one, keep it.
         Some(_) if state.config_error_report.is_some() && !showing_effect_error => return,
@@ -1705,9 +2390,7 @@ fn note_frame_evaluation(
 /// `SHOJI_RENDER_AHEAD=0` turns render-ahead off everywhere (measurement and fallback).
 fn render_ahead_env_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("SHOJI_RENDER_AHEAD").is_none_or(|value| value != "0")
-    })
+    *ENABLED.get_or_init(|| std::env::var_os("SHOJI_RENDER_AHEAD").is_none_or(|value| value != "0"))
 }
 
 /// Whether the next frame of `surface` may be rendered now, while the previous one's
@@ -1742,6 +2425,16 @@ fn render_ahead_allowed(surface: &SurfaceData, policy_allows: bool) -> bool {
 }
 
 fn drop_ahead_frame(surface: &mut SurfaceData) {
+    // Every caller drops the deferred frame too, so a frame still on the render GPU is
+    // dropped whichever it was.
+    if let Some(staging) = surface.cross_gpu_staging.take()
+        && staging.flip_done.is_some()
+    {
+        // Its flip completed and `frame_finish` left the surface waiting for this frame:
+        // nothing is in flight any more.
+        surface.frame_pending = false;
+        surface.in_flight_frame_target = None;
+    }
     surface.ahead_submit = None;
     surface.ahead_held_client_buffers.clear();
     surface.ahead_attempted = false;
@@ -1774,6 +2467,7 @@ fn reset_surface_after_tty_pause(surface: &mut SurfaceData) {
     surface.commit_timing_timer_armed = false;
     surface.next_frame_target = None;
     surface.tearing_active = false;
+    surface.async_flip_in_flight = false;
     surface.redraw_state = TtyRedrawState::Idle;
 }
 
@@ -1845,6 +2539,7 @@ fn power_off_surface(surface: &mut SurfaceData, session_active: bool) {
     surface.cursor_on_plane = false;
     surface.cursor_move_pending = false;
     surface.tearing_active = false;
+    surface.async_flip_in_flight = false;
     surface.queued_at = None;
     surface.next_frame_target = None;
     surface.power_cleared = false;
@@ -1861,7 +2556,9 @@ fn power_off_surface(surface: &mut SurfaceData, session_active: bool) {
 
 fn clear_powered_off_surface(surface: &mut SurfaceData) {
     surface.power_cleared = true;
-    if let Err(err) = surface.drm_output.with_compositor(|compositor| compositor.clear()) {
+    if let SurfaceTarget::Drm(drm_output) = &surface.target
+        && let Err(err) = drm_output.with_compositor(|compositor| compositor.clear())
+    {
         warn!(output = %surface.output.name(), ?err, "failed to switch output off");
     }
     // Nothing scans these out any more.
@@ -1871,12 +2568,14 @@ fn clear_powered_off_surface(surface: &mut SurfaceData) {
 fn power_on_surface(surface: &mut SurfaceData) {
     surface.power_cleared = false;
     // The swapchain contents predate the dark period; render the first frame from scratch.
-    surface.drm_output.reset_buffers();
+    surface.target.reset_buffers();
     if let Some(target) = surface.cross_gpu.as_mut() {
         target.reset(&surface.output);
     }
     surface.redraw_state = if surface.frame_pending {
-        TtyRedrawState::WaitingForVBlank { redraw_needed: true }
+        TtyRedrawState::WaitingForVBlank {
+            redraw_needed: true,
+        }
     } else {
         TtyRedrawState::Queued
     };
@@ -1909,7 +2608,11 @@ fn schedule_powered_off_frame_callbacks(
         TimeoutAction::ToDuration(POWERED_OFF_FRAME_CALLBACK_INTERVAL)
     });
     if inserted.is_err() {
-        warn!(?node, ?crtc, "failed to schedule powered-off frame callbacks");
+        warn!(
+            ?node,
+            ?crtc,
+            "failed to schedule powered-off frame callbacks"
+        );
     }
 }
 
@@ -1935,6 +2638,9 @@ struct TtyRenderFrameResult {
     overlay_details: Vec<String>,
     cursor_plane_assigned: bool,
     states: RenderElementStates,
+    /// A cross-GPU frame the render GPU is still working on: rendered, but not staged in the
+    /// `DrmCompositor` yet (see `CrossGpuFrame::Pending`).
+    cross_gpu_pending: Option<smithay::backend::renderer::sync::SyncPoint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2001,13 +2707,7 @@ pub struct BackendData {
     /// Per-CRTC (window start, count) of recent surface rebuilds after failed
     /// atomic commit tests. Bounds the recovery path: a configuration the
     /// kernel keeps rejecting must not turn into an endless reset loop.
-    surface_reset_attempts: HashMap<
-        crtc::Handle, 
-        (
-            Instant, 
-            u32,
-        ),
-    >,
+    surface_reset_attempts: HashMap<crtc::Handle, (Instant, u32)>,
 }
 
 fn driver_load_error(path: &Path, step: &str, error: &dyn std::fmt::Display) -> std::io::Error {
@@ -2038,9 +2738,8 @@ pub fn device_added(
     // Both steps load the GPU driver's userspace (GBM backend, EGL vendor library). When that
     // fails the bare errno says nothing, while the real reason is usually on stderr from
     // MESA-LOADER / libglvnd: a driver that cannot be loaded into this process.
-    let gbm = Device::new(fd.clone()).map_err(|error| {
-        driver_load_error(path, "create a GBM device", &error)
-    })?;
+    let gbm = Device::new(fd.clone())
+        .map_err(|error| driver_load_error(path, "create a GBM device", &error))?;
 
     let egl = unsafe { EGLDisplay::new(gbm.clone()) }
         .map_err(|error| driver_load_error(path, "initialize EGL", &error))?;
@@ -2118,13 +2817,13 @@ pub fn device_added(
     // visible as the window turning transparent for a frame.
     if state.drm_syncobj_state.is_none() {
         if smithay::wayland::drm_syncobj::supports_syncobj_eventfd(&fd) {
-            state.drm_syncobj_state = Some(
-                smithay::wayland::drm_syncobj::DrmSyncobjState::new::<ShojiWM>(
-                    &state.display_handle,
-                    fd.clone(),
-                ),
+            state.drm_syncobj_state = Some(smithay::wayland::drm_syncobj::DrmSyncobjState::new::<
+                ShojiWM,
+            >(&state.display_handle, fd.clone()));
+            info!(
+                ?node,
+                "initialized linux-drm-syncobj global (explicit sync)"
             );
-            info!(?node, "initialized linux-drm-syncobj global (explicit sync)");
         } else {
             warn!(
                 ?node,
@@ -2180,28 +2879,23 @@ pub fn device_added(
         allocator,
         exporter,
         Some(gbm.clone()),
-        [
-            Format::Abgr2101010,
-            Format::Argb2101010,
-            Format::Argb8888
-        ],
+        [Format::Abgr2101010, Format::Argb2101010, Format::Argb8888],
         render_formats,
     );
 
-    let supports_fp16 = crate::backend::hdr_pipeline::probe_fp16_render_support(
-        &mut renderer
-    );
-    info!(
-        ?node,
-        supports_fp16,
-        "probed fp16 render target support"
-    );
+    let supports_fp16 = crate::backend::hdr_pipeline::probe_fp16_render_support(&mut renderer);
+    info!(?node, supports_fp16, "probed fp16 render target support");
 
     let drm_loop_handle = loop_handle.clone();
     let drm_events = loop_handle.insert_source(drm_events, move |event, metadata, state| {
         if let DrmEvent::VBlank(crtc) = event {
             trace!(?node, ?crtc, "received drm vblank");
             frame_finish(state, &drm_loop_handle, node, crtc, metadata);
+            // The next frame can start now, and it should show where the pointer is: this
+            // is what keeps a drag's redraws in step with the display. Not any earlier:
+            // without a driver timestamp, `frame_finish` takes the time it runs for the
+            // time of the flip.
+            state.flush_pointer_dispatch();
         }
     })?;
 
@@ -2240,7 +2934,12 @@ pub fn device_added(
             // it again (see `PendingConnectorRetry`), and one failing connector must not cost
             // the others on this device.
             if let Err(err) = connector_connected(state, node, crtc, connector.clone()) {
-                warn!(?node, ?crtc, ?err, "connector failed to initialize; queueing retry");
+                warn!(
+                    ?node,
+                    ?crtc,
+                    ?err,
+                    "connector failed to initialize; queueing retry"
+                );
                 queue_connector_retry(state, node, crtc, connector);
             }
         }
@@ -2323,10 +3022,32 @@ fn drivers_take_part_in_implicit_sync(drivers: &[Option<String>]) -> bool {
 #[cfg(test)]
 mod vblank_grid_tests {
     use super::{
-        VBLANK_GRID_HISTORY, ratchet_frame_target, sanitize_next_frame_target, vblank_grid,
+        HeldSubmit, VBLANK_GRID_HISTORY, held_submit, ratchet_frame_target,
+        sanitize_next_frame_target, vblank_grid,
     };
     use std::collections::VecDeque;
     use std::time::Duration;
+
+    /// A frame is held until its deadline. Past it, a fixed rate submits it at once, and VRR
+    /// (the panel is waiting for it) after the input that is already in.
+    #[test]
+    fn held_frames_wait_for_the_deadline_then_for_pending_input_under_vrr() {
+        let ms = Duration::from_millis;
+        for vrr in [false, true] {
+            assert_eq!(
+                held_submit(vrr, Some(ms(105)), ms(100)),
+                Some(HeldSubmit::Deadline(ms(5)))
+            );
+        }
+        assert_eq!(held_submit(false, Some(ms(100)), ms(100)), None);
+        assert_eq!(held_submit(false, None, ms(100)), None);
+        for deadline in [Some(ms(100)), Some(ms(95)), None] {
+            assert_eq!(
+                held_submit(true, deadline, ms(100)),
+                Some(HeldSubmit::AfterPendingInput)
+            );
+        }
+    }
 
     const PERIOD_US: f64 = 1_000_000.0 / 120.0;
 
@@ -2375,7 +3096,11 @@ mod vblank_grid_tests {
     fn a_late_first_event_is_corrected_by_the_next_on_time_one() {
         let targets = predictions(&[2800.0, 200.0]);
         let expected = 1_000_000.0 + 2.0 * PERIOD_US + 200.0;
-        assert!((targets[1] - expected).abs() < 1.0, "predicted {} us", targets[1]);
+        assert!(
+            (targets[1] - expected).abs() < 1.0,
+            "predicted {} us",
+            targets[1]
+        );
     }
 
     /// Tearing flips from a fullscreen game complete faster than the refresh period. The
@@ -2419,11 +3144,246 @@ mod vblank_grid_tests {
 }
 
 #[cfg(test)]
+mod window_backdrop_effect_tests {
+    use super::{TtyRenderElements, window_backdrop_effect_elements};
+    use crate::ssd::{
+        CompiledEffect, EffectAlphaMode, EffectInput, EffectInvalidationPolicy, EffectStage,
+        LogicalRect, ShaderModule, ShaderStage, WindowEffectSlot,
+    };
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::egl::{EGLContext, EGLDisplay};
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+    use smithay::backend::renderer::element::{Element, Id, Kind};
+    use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+    use smithay::backend::renderer::utils::CommitCounter;
+    use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen};
+    use smithay::utils::{Physical, Rectangle, Scale, Size, Transform};
+
+    fn try_renderer() -> Option<GlesRenderer> {
+        let gbm = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/dri/renderD128")
+            .ok()
+            .and_then(|fd| smithay::backend::allocator::gbm::GbmDevice::new(fd).ok())?;
+        let egl = unsafe { EGLDisplay::new(gbm).ok()? };
+        let ctx = EGLContext::new(&egl).ok()?;
+        unsafe { GlesRenderer::new(ctx).ok() }
+    }
+
+    fn solid(rect: Rectangle<i32, Physical>, color: Color32F) -> TtyRenderElements {
+        TtyRenderElements::Blink(SolidColorRenderElement::new(
+            Id::new(),
+            rect,
+            0,
+            color,
+            Kind::Unspecified,
+        ))
+    }
+
+    fn pass_through_slot(
+        shader_path: &std::path::Path,
+        invalidate: EffectInvalidationPolicy,
+    ) -> WindowEffectSlot {
+        WindowEffectSlot {
+            effect: CompiledEffect {
+                input: EffectInput::Backdrop,
+                capture_padding: 0,
+                invalidate,
+                pipeline: vec![EffectStage::Shader(ShaderStage {
+                    shader: ShaderModule {
+                        path: shader_path.to_string_lossy().into_owned(),
+                    },
+                    uniforms: Default::default(),
+                    textures: Default::default(),
+                })],
+                alpha: EffectAlphaMode::Preserve,
+            },
+            outsets: Default::default(),
+            region: Default::default(),
+        }
+    }
+
+    /// The commit of the element built for `slot` on a second frame, after
+    /// one built from the same state.
+    fn commits_over_two_frames(
+        renderer: &mut GlesRenderer,
+        slot: &WindowEffectSlot,
+    ) -> (CommitCounter, CommitCounter) {
+        let mut state = Default::default();
+        let mut commit = || {
+            let elements = window_backdrop_effect_elements(
+                renderer,
+                &mut state,
+                Rectangle::from_size((48, 48).into()),
+                Scale::from(1.0),
+                LogicalRect::new(8, 8, 32, 32),
+                slot,
+                Default::default(),
+                1.0,
+            )
+            .unwrap();
+            elements[0].current_commit()
+        };
+        (commit(), commit())
+    }
+
+    /// `invalidate: always` re-runs the pipeline every frame; the default only
+    /// when something under the window changes.
+    #[test]
+    fn an_always_invalidated_behind_backdrop_commits_every_frame() {
+        let Some(mut renderer) = try_renderer() else {
+            eprintln!("no render node; skipping");
+            return;
+        };
+        let shader_path = std::path::Path::new("unused.frag");
+        let (first, second) = commits_over_two_frames(
+            &mut renderer,
+            &pass_through_slot(shader_path, EffectInvalidationPolicy::Always),
+        );
+        assert_ne!(first, second);
+        let (first, second) = commits_over_two_frames(
+            &mut renderer,
+            &pass_through_slot(
+                shader_path,
+                EffectInvalidationPolicy::OnSourceDamageBox { damage_padding: 0 },
+            ),
+        );
+        assert_eq!(first, second);
+    }
+
+    /// A window at half opacity over white, with a pass-through
+    /// `backdropSource()` effect behind it, blends with the white once: the
+    /// effect shows what is under the window, not the window again.
+    #[test]
+    fn a_behind_backdrop_shows_what_is_under_a_translucent_window() {
+        let Some(mut renderer) = try_renderer() else {
+            eprintln!("no render node; skipping");
+            return;
+        };
+        let shader_path = std::env::temp_dir().join(format!(
+            "shojiwm-window-backdrop-test-{}.frag",
+            std::process::id()
+        ));
+        std::fs::write(
+            &shader_path,
+            "vec4 shader_main(EffectContext effect) {\n\
+             \x20   return texture2D(tex, effect.texture_uv);\n\
+             }\n",
+        )
+        .unwrap();
+        let slot = pass_through_slot(&shader_path, EffectInvalidationPolicy::Always);
+        let size = Size::<i32, Physical>::from((48, 48));
+        let opacity = 0.5;
+        let mut state = Default::default();
+        let behind = window_backdrop_effect_elements(
+            &mut renderer,
+            &mut state,
+            Rectangle::from_size((48, 48).into()),
+            Scale::from(1.0),
+            LogicalRect::new(8, 8, 32, 32),
+            &slot,
+            Default::default(),
+            opacity,
+        )
+        .unwrap();
+        assert_eq!(behind.len(), 1);
+
+        // Front to back: the window (41 73 105, premultiplied at its opacity),
+        // the effect, the white below.
+        let [r, g, b] = [41.0f32, 73.0, 105.0].map(|channel| channel / 255.0 * opacity);
+        let mut elements = vec![solid(
+            Rectangle::new((8, 8).into(), (32, 32).into()),
+            Color32F::new(r, g, b, opacity),
+        )];
+        elements.extend(behind);
+        elements.push(solid(
+            Rectangle::from_size(size),
+            Color32F::new(1.0, 1.0, 1.0, 1.0),
+        ));
+        let mut target: GlesTexture = Offscreen::<GlesTexture>::create_buffer(
+            &mut renderer,
+            Fourcc::Abgr8888,
+            (size.w, size.h).into(),
+        )
+        .unwrap();
+        {
+            let mut fb = renderer.bind(&mut target).unwrap();
+            let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+            tracker
+                .render_output(&mut renderer, &mut fb, 0, &elements, [0.0, 0.0, 0.0, 0.0])
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(&shader_path);
+        let pixels = {
+            let fb = renderer.bind(&mut target).unwrap();
+            let mapping = renderer
+                .copy_framebuffer(&fb, Rectangle::from_size((48, 48).into()), Fourcc::Abgr8888)
+                .unwrap();
+            drop(fb);
+            renderer.map_texture(&mapping).unwrap().to_vec()
+        };
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * 48 + x) * 4;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+        };
+        let near = |actual: [u8; 3], expected: [u8; 3]| {
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 1)
+        };
+        // Half of 41 73 105 over white. Drawing the window into the backdrop
+        // too gave 95 119 143.
+        let inside = pixel(24, 24);
+        assert!(
+            near(inside, [148, 164, 180]),
+            "inside the window: {inside:?}"
+        );
+        assert_eq!(pixel(2, 2), [255, 255, 255], "outside the window");
+    }
+}
+
+#[cfg(test)]
+mod direct_scanout_setting_tests {
+    use super::{TTY_FRAME_FLAGS, with_direct_scanout_setting};
+    use crate::config::RuntimeOutputConfig;
+    use smithay::backend::drm::compositor::FrameFlags;
+
+    fn config(direct_scanout: Option<bool>) -> RuntimeOutputConfig {
+        serde_json::from_value(serde_json::json!({ "directScanout": direct_scanout })).unwrap()
+    }
+
+    #[test]
+    fn only_an_explicit_false_turns_plane_scanout_off() {
+        assert_eq!(
+            with_direct_scanout_setting(TTY_FRAME_FLAGS, None),
+            TTY_FRAME_FLAGS
+        );
+        for unset_or_on in [None, Some(true)] {
+            assert_eq!(
+                with_direct_scanout_setting(TTY_FRAME_FLAGS, Some(&config(unset_or_on))),
+                TTY_FRAME_FLAGS
+            );
+        }
+        assert_eq!(
+            with_direct_scanout_setting(TTY_FRAME_FLAGS, Some(&config(Some(false)))),
+            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
+            "the cursor plane stays"
+        );
+    }
+}
+
+#[cfg(test)]
 mod implicit_sync_tests {
     use super::drivers_take_part_in_implicit_sync as trusted;
 
     fn gpus(drivers: &[Option<&str>]) -> Vec<Option<String>> {
-        drivers.iter().map(|driver| driver.map(str::to_owned)).collect()
+        drivers
+            .iter()
+            .map(|driver| driver.map(str::to_owned))
+            .collect()
     }
 
     #[test]
@@ -2506,6 +3466,20 @@ fn collect_client_buffers_for_hold(
     for window in windows {
         window.with_surfaces(|_, states| hold(states));
     }
+    if state.session_lock_active
+        && state
+            .session_lock_surface_for_output(output)
+            .as_ref()
+            .is_some_and(crate::backend::lock_scene::locker_ready)
+    {
+        for window in state.space.elements().filter(|window| {
+            !windows.contains(window)
+                && state.space.outputs_for_element(window).contains(output)
+                && crate::backend::lock_scene::window_selected(window)
+        }) {
+            window.with_surfaces(|_, states| hold(states));
+        }
+    }
     for layer in layer_map_for_output(output).layers() {
         layer.with_surfaces(|_, states| hold(states));
     }
@@ -2513,11 +3487,15 @@ fn collect_client_buffers_for_hold(
     // between this and the render, so the pointer cannot move in between.
     let cursor_drawn_here = state.cursor_override.is_none()
         && state.config_cursor_override.is_none()
-        && state.space.output_geometry(output).is_some_and(|output_geo| {
-            state.seat.get_pointer().is_some_and(|pointer| {
-                output_geo.to_f64().contains(pointer.current_location())
-            })
-        });
+        && state
+            .space
+            .output_geometry(output)
+            .is_some_and(|output_geo| {
+                state
+                    .seat
+                    .get_pointer()
+                    .is_some_and(|pointer| output_geo.to_f64().contains(pointer.current_location()))
+            });
     let roots = state
         .session_lock_surface_for_output(output)
         .map(|lock_surface| lock_surface.wl_surface().clone())
@@ -2587,7 +3565,7 @@ fn frame_finish(
     }
 
     trace!(?node, ?crtc, "marking frame submitted");
-    let submit_result = surface.drm_output.frame_submitted();
+    let submitted_feedback = surface.target.frame_submitted();
     let present_sequence = metadata
         .as_ref()
         .map(|metadata| metadata.sequence)
@@ -2643,8 +3621,7 @@ fn frame_finish(
     // commit deadline subtracts this so its lead time is real, not
     // timestamp-space. Event delivery jitters with dispatch load, so smooth
     // with an EMA rather than trusting single samples.
-    let lead_sample =
-        presentation_clock.saturating_sub(Duration::from(state.clock.now()));
+    let lead_sample = presentation_clock.saturating_sub(Duration::from(state.clock.now()));
     surface.vblank_timestamp_lead = (surface.vblank_timestamp_lead * 7 + lead_sample) / 8;
     // Adapt the cursor commit margin from where fast-path commits actually
     // land. Ratchet only: a miss (landed at least half a period past its
@@ -2703,8 +3680,7 @@ fn frame_finish(
         // scanout timestamp. Negative would mean the event (and this handler)
         // ran before the moment the timestamp refers to — a driver that
         // timestamps the upcoming scanout rather than the completed one.
-        let event_delay_ms =
-            ms(Duration::from(state.clock.now())) - ms(presentation_clock);
+        let event_delay_ms = ms(Duration::from(state.clock.now())) - ms(presentation_clock);
         info!(
             output = %output_name,
             input_to_photon_ms = sub(presentation_clock, in_flight.input.event_time),
@@ -2720,28 +3696,40 @@ fn frame_finish(
             "latency trace: pointer input to photon"
         );
     }
-    if let Ok(user_data) = submit_result {
-        let clock = presentation_clock;
+    let async_flip = std::mem::take(&mut surface.async_flip_in_flight);
+    if let Some(mut feedback) = submitted_feedback {
         let sequence = present_sequence;
-        let flags = if metadata
+        // amdgpu stamps an async flip with the vblank before it, so a game tearing
+        // at 180 fps on 120 Hz was told its frames came in pairs, 0 and 8.33 ms
+        // apart, while each reached the screen ~0.1 ms after its commit. The
+        // flip took effect when its completion event arrived; report that,
+        // as not vsynced. `presentation_clock` stays on the vblank grid for
+        // our own frame timing.
+        let (clock, flags) = if async_flip {
+            (
+                Duration::from(state.clock.now()),
+                wp_presentation_feedback::Kind::HwCompletion,
+            )
+        } else if metadata
             .as_ref()
             .is_some_and(|metadata| matches!(metadata.time, DrmEventTime::Monotonic(_)))
         {
-            wp_presentation_feedback::Kind::Vsync
-                | wp_presentation_feedback::Kind::HwClock
-                | wp_presentation_feedback::Kind::HwCompletion
+            (
+                presentation_clock,
+                wp_presentation_feedback::Kind::Vsync
+                    | wp_presentation_feedback::Kind::HwClock
+                    | wp_presentation_feedback::Kind::HwCompletion,
+            )
         } else {
-            wp_presentation_feedback::Kind::Vsync
+            (presentation_clock, wp_presentation_feedback::Kind::Vsync)
         };
 
-        if let Some(mut feedback) = user_data.flatten() {
-            feedback.presented::<Duration, Monotonic>(
-                clock,
-                Refresh::fixed(surface.frame_duration),
-                sequence as u64,
-                flags,
-            );
-        }
+        let refresh = if surface.vrr {
+            Refresh::variable(surface.frame_duration)
+        } else {
+            Refresh::fixed(surface.frame_duration)
+        };
+        feedback.presented::<Duration, Monotonic>(clock, refresh, sequence as u64, flags);
     }
 
     surface.last_presented_at = Some(presentation_clock);
@@ -2762,20 +3750,21 @@ fn frame_finish(
         );
     }
     if crate::env_flag!("SHOJI_XDG_POPUP_LATENCY_DEBUG")
-        && let Some(popup_debug) = state.popup_latency_debug.take() {
-            tracing::info!(
-                surface_id = popup_debug.surface_id,
-                created_to_frame_finish_ms = presentation_clock
-                    .checked_sub(popup_debug.created_at)
-                    .map(|delta| delta.as_secs_f64() * 1000.0),
-                commit_to_frame_finish_ms = popup_debug
-                    .committed_at
-                    .and_then(|commit| presentation_clock.checked_sub(commit))
-                    .map(|delta| delta.as_secs_f64() * 1000.0),
-                output = %surface.output.name(),
-                "xdg popup latency: frame finish"
-            );
-        }
+        && let Some(popup_debug) = state.popup_latency_debug.take()
+    {
+        tracing::info!(
+            surface_id = popup_debug.surface_id,
+            created_to_frame_finish_ms = presentation_clock
+                .checked_sub(popup_debug.created_at)
+                .map(|delta| delta.as_secs_f64() * 1000.0),
+            commit_to_frame_finish_ms = popup_debug
+                .committed_at
+                .and_then(|commit| presentation_clock.checked_sub(commit))
+                .map(|delta| delta.as_secs_f64() * 1000.0),
+            output = %surface.output.name(),
+            "xdg popup latency: frame finish"
+        );
+    }
 
     surface.frame_pending = false;
     // The flip is done, so the GPU finished reading these: release them to their clients now.
@@ -2800,6 +3789,19 @@ fn frame_finish(
     };
     // The flip is done, so the next one may get a frame rendered ahead of it.
     surface.ahead_attempted = false;
+    if surface.ahead_submit.is_some()
+        && let Some(staging) = surface
+            .cross_gpu_staging
+            .as_mut()
+            .filter(|staging| staging.ahead)
+    {
+        // The frame rendered ahead is still on the render GPU; `finish_cross_gpu_frame`
+        // submits it once it is staged. Until then it is the frame in flight.
+        staging.flip_done = Some(redraw_needed);
+        surface.frame_pending = true;
+        surface.redraw_state = TtyRedrawState::WaitingForVBlank { redraw_needed };
+        return;
+    }
     if let Some(ahead) = surface.ahead_submit.take() {
         // A frame was rendered ahead while this flip was in flight; it goes next. It
         // carries the cursor, so a pending fast-path move is superseded.
@@ -2889,13 +3891,7 @@ fn render_queued_surface_after_frame_finish(
             );
         }
         Ok(RenderSurfaceOutcome::CommitFailed) => {
-            if let Err(
-                err,
-            ) = reset_surface_after_commit_failure(
-                state,
-                node,
-                crtc,
-            ) {
+            if let Err(err) = reset_surface_after_commit_failure(state, node, crtc) {
                 // This path was never fatal; stay consistent and let the
                 // main render loop decide when a reset storm ends the session.
                 warn!(
@@ -2924,16 +3920,14 @@ fn render_queued_surface_after_frame_finish(
 /// composites the cursor into the encode pass instead.
 fn hdr_hardware_cursor_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !std::env::var("SHOJI_HDR_SOFTWARE_CURSOR").is_ok_and(|value| value == "1")
-    })
+    *ENABLED
+        .get_or_init(|| !std::env::var("SHOJI_HDR_SOFTWARE_CURSOR").is_ok_and(|value| value == "1"))
 }
 
 pub fn cursor_fast_path_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("SHOJI_CURSOR_FAST_PATH").is_none_or(|value| value != "0")
-    })
+    *ENABLED
+        .get_or_init(|| std::env::var_os("SHOJI_CURSOR_FAST_PATH").is_none_or(|value| value != "0"))
 }
 
 /// Fixed override for the cursor commit margin (`SHOJI_CURSOR_COMMIT_MARGIN_MS`).
@@ -3035,10 +4029,15 @@ fn submit_deferred_frame(
     let queue_started_at = Instant::now();
     let submit_error = {
         timescope::scope!("tty deferred queue_frame");
-        surface
-            .drm_output
-            .queue_frame_tearing(Some(deferred.feedback), false)
-            .err()
+        match &mut surface.target {
+            SurfaceTarget::Drm(drm_output) => drm_output
+                .queue_frame_tearing(Some(deferred.feedback), false)
+                .err(),
+            SurfaceTarget::Headless(headless) => {
+                headless.queue_frame(deferred.feedback);
+                None
+            }
+        }
     };
     match submit_error {
         None => {
@@ -3070,7 +4069,9 @@ fn submit_deferred_frame(
                 == TtyRedrawState::WaitingForVBlank {
                     redraw_needed: true,
                 };
-            let policy_allows = state.frame_pacing.allows_render_ahead(&surface.output.name());
+            let policy_allows = state
+                .frame_pacing
+                .allows_render_ahead(&surface.output.name());
             if redraw_waiting && render_ahead_allowed(surface, policy_allows) {
                 surface.redraw_state = TtyRedrawState::Queued;
                 render_queued_surface_after_frame_finish(state, loop_handle, node, crtc);
@@ -3141,37 +4142,260 @@ fn submit_ahead_frame(
     if cursor_fast_path_enabled()
         && surface.cursor_on_plane
         && pointer_moving
-        && let Some(deadline) = commit_deadline(surface, now)
-        && deadline > now
+        && let Some(hold) = held_submit(surface.vrr, commit_deadline(surface, now), now)
+        && arm_held_submit(loop_handle, node, crtc, generation, hold)
     {
+        return;
+    }
+    submit_deferred_frame(state, loop_handle, node, crtc, generation, false);
+}
+
+/// Have `finish_cross_gpu_frame` take the cross-GPU frame of `generation` on once `sync`
+/// is reached, without the CPU waiting for the render GPU in the meantime.
+fn schedule_cross_gpu_staging(
+    loop_handle: &LoopHandle<'_, ShojiWM>,
+    node: DrmNode,
+    crtc: crtc::Handle,
+    generation: u64,
+    sync: smithay::backend::renderer::sync::SyncPoint,
+) {
+    use smithay::reexports::calloop::{Interest, Mode, PostAction, generic::Generic};
+    if let Some(fence) = sync.export() {
         let callback_loop_handle = loop_handle.clone();
-        if loop_handle
-            .insert_source(Timer::from_duration(deadline - now), move |_, _, state| {
-                submit_deferred_frame(state, &callback_loop_handle, node, crtc, generation, true);
-                TimeoutAction::Drop
-            })
-            .is_ok()
-        {
+        let inserted = loop_handle.insert_source(
+            Generic::new(fence, Interest::READ, Mode::OneShot),
+            move |_, _, state| {
+                finish_cross_gpu_frame(state, &callback_loop_handle, node, crtc, generation);
+                Ok(PostAction::Remove)
+            },
+        );
+        if inserted.is_ok() {
             return;
         }
     }
-    submit_deferred_frame(state, loop_handle, node, crtc, generation, false);
+    // No fence to watch: wait for the frame here, and take it on once this render is over.
+    let _ = sync.wait();
+    let callback_loop_handle = loop_handle.clone();
+    loop_handle.insert_idle(move |state| {
+        finish_cross_gpu_frame(state, &callback_loop_handle, node, crtc, generation);
+    });
+}
+
+/// The render GPU finished the cross-GPU frame of `generation`: stage it on the output's
+/// GPU and submit it the way it was held (`deferred_submit`, or `ahead_submit` once its
+/// flip is done).
+fn finish_cross_gpu_frame(
+    state: &mut ShojiWM,
+    loop_handle: &LoopHandle<'_, ShojiWM>,
+    node: DrmNode,
+    crtc: crtc::Handle,
+    generation: u64,
+) {
+    let (staging, staged) = {
+        let Some(BackendData {
+            renderer, surfaces, ..
+        }) = state.tty_backends.get_mut(&node)
+        else {
+            return;
+        };
+        let Some(surface) = surfaces.get_mut(&crtc) else {
+            return;
+        };
+        // Gone when the frame was dropped (power-off, a mode change, a paused session).
+        let Some(staging) = surface
+            .cross_gpu_staging
+            .take_if(|staging| staging.generation == generation)
+        else {
+            return;
+        };
+        let staged = match (surface.cross_gpu.as_mut(), &mut surface.target) {
+            (Some(target), SurfaceTarget::Drm(drm_output)) => {
+                timescope::scope!("tty stage cross-gpu frame");
+                stage_cross_gpu_frame(
+                    target,
+                    renderer,
+                    drm_output,
+                    &surface.output,
+                    staging.clear_color,
+                    staging.frame_flags,
+                )
+                .map(|_| ())
+            }
+            _ => Err("the output has no cross-gpu target any more".into()),
+        };
+        if ShojiWM::motion_trace_enabled() {
+            let frame_target = if staging.ahead {
+                surface.ahead_submit.as_ref()
+            } else {
+                surface.deferred_submit.as_ref()
+            }
+            .map(|submit| submit.frame_target);
+            let wall = Duration::from(state.clock.now());
+            info!(
+                output = %surface.output.name(),
+                ahead = staging.ahead,
+                flip_done = staging.flip_done.is_some(),
+                wall_ms = wall.as_secs_f64() * 1000.0,
+                frame_time_ms = frame_target.map(|target| target.as_secs_f64() * 1000.0),
+                // Negative: the frame reached the output's GPU after the vblank it was for.
+                slack_ms = frame_target
+                    .map(|target| (target.as_secs_f64() - wall.as_secs_f64()) * 1000.0),
+                "motion trace: cross-gpu staged"
+            );
+        }
+        if let Err(error) = &staged {
+            warn!(
+                output = %surface.output.name(),
+                ?error,
+                "failed to stage the cross-gpu frame; rendering a new one"
+            );
+            if staging.ahead {
+                surface.ahead_submit = None;
+                surface.ahead_held_client_buffers.clear();
+                if staging.flip_done.is_some() {
+                    surface.frame_pending = false;
+                    surface.in_flight_frame_target = None;
+                    surface.redraw_state = TtyRedrawState::Idle;
+                }
+            } else {
+                surface.deferred_submit = None;
+                surface.deferred_submit_generation =
+                    surface.deferred_submit_generation.wrapping_add(1);
+                surface.frame_pending = false;
+                surface.redraw_state = TtyRedrawState::Idle;
+                surface.held_client_buffers.clear();
+            }
+        }
+        (staging, staged)
+    };
+    if staged.is_err() {
+        state.schedule_redraw();
+        return;
+    }
+    if !staging.ahead {
+        submit_deferred_frame(
+            state,
+            loop_handle,
+            node,
+            crtc,
+            staging.deferred_generation,
+            false,
+        );
+        return;
+    }
+    // An ahead frame goes once the flip before it is done; `frame_finish` did not submit it
+    // if that flip completed first.
+    let Some(flip_redraw_needed) = staging.flip_done else {
+        return;
+    };
+    let ahead = {
+        let Some(surface) = state
+            .tty_backends
+            .get_mut(&node)
+            .and_then(|backend| backend.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        let Some(ahead) = surface.ahead_submit.take() else {
+            return;
+        };
+        surface.held_client_buffers = std::mem::take(&mut surface.ahead_held_client_buffers);
+        surface.cursor_move_pending = false;
+        let redraw_needed = flip_redraw_needed
+            || surface.redraw_state
+                == TtyRedrawState::WaitingForVBlank {
+                    redraw_needed: true,
+                };
+        (ahead, redraw_needed)
+    };
+    submit_ahead_frame(state, loop_handle, node, crtc, ahead.0, ahead.1);
 }
 
 /// Deadline for a commit that wants to land on the next vblank while carrying
 /// the freshest possible cursor position: `predicted next vblank − (margin +
 /// timestamp skew)`. `None` when there is no vblank basis to predict from.
+///
+/// Under VRR the next vblank is the earliest one, a period after the last flip: the panel
+/// cannot go faster than its maximum rate, so while the pointer keeps moving it runs at
+/// that rate and a frame committed right after a flip waits a whole period, just as at a
+/// fixed rate (measured: commit to photon 8.1ms at 120Hz). Past that point the panel waits
+/// for the next frame instead, so there is no later vblank to aim for and the deadline
+/// stays in the past.
 fn commit_deadline(surface: &SurfaceData, now: Duration) -> Option<Duration> {
     let last_presented_at = surface.last_presented_at?;
     let period = surface.frame_duration;
     if period.is_zero() {
         return None;
     }
-    let elapsed_periods =
-        (now.saturating_sub(last_presented_at).as_nanos() / period.as_nanos()) as u32;
+    let elapsed_periods = if surface.vrr {
+        0
+    } else {
+        (now.saturating_sub(last_presented_at).as_nanos() / period.as_nanos()) as u32
+    };
     let next_vblank = last_presented_at + period * (elapsed_periods + 1);
     let margin = cursor_commit_margin_override().unwrap_or(surface.cursor_commit_margin);
     Some(next_vblank.saturating_sub(margin + surface.vblank_timestamp_lead))
+}
+
+/// When a frame rendered while the pointer moves is submitted, so that its cursor plane
+/// carries the freshest pointer position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldSubmit {
+    /// After this long: just before the next vblank (`commit_deadline`).
+    Deadline(Duration),
+    /// Under VRR, past the deadline: the panel is waiting for this frame and shows it as
+    /// soon as it is committed, so it goes out as soon as the event loop has handled the
+    /// input that arrived while it rendered.
+    AfterPendingInput,
+}
+
+/// How to hold a frame rendered while the pointer moves; `None` submits it now (at a fixed
+/// rate, its deadline already passed or there is no vblank to predict from).
+fn held_submit(vrr: bool, deadline: Option<Duration>, now: Duration) -> Option<HeldSubmit> {
+    match deadline {
+        Some(deadline) if deadline > now => Some(HeldSubmit::Deadline(deadline - now)),
+        _ if vrr => Some(HeldSubmit::AfterPendingInput),
+        _ => None,
+    }
+}
+
+/// Arm the submission of the frame held as the surface's `deferred_submit` (`generation`).
+/// `false` when nothing could be armed; the caller submits the frame itself.
+fn arm_held_submit(
+    loop_handle: &LoopHandle<'_, ShojiWM>,
+    node: DrmNode,
+    crtc: crtc::Handle,
+    generation: u64,
+    hold: HeldSubmit,
+) -> bool {
+    let callback_loop_handle = loop_handle.clone();
+    match hold {
+        HeldSubmit::Deadline(delay) => loop_handle
+            .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                submit_deferred_frame(state, &callback_loop_handle, node, crtc, generation, true);
+                TimeoutAction::Drop
+            })
+            .is_ok(),
+        // The render ran on this thread, so input that arrived meanwhile is still unread.
+        // An expired timer makes the next poll return at once with whatever is ready, and
+        // an idle callback runs after every source that poll woke has been dispatched.
+        HeldSubmit::AfterPendingInput => loop_handle
+            .insert_source(Timer::immediate(), move |_, _, _| {
+                let submit_loop_handle = callback_loop_handle.clone();
+                callback_loop_handle.insert_idle(move |state| {
+                    submit_deferred_frame(
+                        state,
+                        &submit_loop_handle,
+                        node,
+                        crtc,
+                        generation,
+                        false,
+                    );
+                });
+                TimeoutAction::Drop
+            })
+            .is_ok(),
+    }
 }
 
 /// Record which vblank a deadline-scheduled commit targets so `frame_finish`
@@ -3267,6 +4491,8 @@ fn fast_cursor_move_inner(
     // no point arming a cursor timer of our own: patching the staged frame
     // immediately (below) is free, and the hold timer re-patches with the
     // final position right before it submits.
+    // Under VRR the deadline is a period after the last flip (`commit_deadline`); past it
+    // the panel shows a commit at once, so the position goes out right away.
     if allow_defer && surface.deferred_submit.is_none() {
         let now = Duration::from(clock.now());
         if let Some(deadline) = commit_deadline(surface, now) {
@@ -3298,6 +4524,11 @@ fn fast_cursor_move_inner(
                             surface.cursor_commit_timer_armed = false;
                             true
                         };
+                        // Motion the config has yet to see may well lead to a redraw (it does
+                        // during a drag), which needs this flip more than the cursor does.
+                        if timer_is_current {
+                            state.flush_pointer_dispatch();
+                        }
                         // A pending full redraw carries the cursor position by
                         // itself; committing here as well would only occupy
                         // the CRTC ahead of it.
@@ -3325,7 +4556,7 @@ fn fast_cursor_move_inner(
         .to_physical(scale)
         .to_i32_round();
 
-    match surface.drm_output.update_cursor_position(location, None) {
+    match surface.target.update_cursor_position(location) {
         Ok(CursorMoveOutcome::Committed) => {
             record_margin_learning_sample(surface, Duration::from(clock.now()));
             surface.cursor_move_pending = false;
@@ -3402,20 +4633,21 @@ pub fn render_if_needed(
     }
 
     if crate::env_flag!("SHOJI_XDG_POPUP_LATENCY_DEBUG")
-        && let Some(popup_debug) = state.popup_latency_debug {
-            let now = Duration::from(state.clock.now());
-            tracing::info!(
-                surface_id = popup_debug.surface_id,
-                created_to_render_start_ms = now
-                    .checked_sub(popup_debug.created_at)
-                    .map(|delta| delta.as_secs_f64() * 1000.0),
-                commit_to_render_start_ms = popup_debug
-                    .committed_at
-                    .and_then(|commit| now.checked_sub(commit))
-                    .map(|delta| delta.as_secs_f64() * 1000.0),
-                "xdg popup latency: render_if_needed start"
-            );
-        }
+        && let Some(popup_debug) = state.popup_latency_debug
+    {
+        let now = Duration::from(state.clock.now());
+        tracing::info!(
+            surface_id = popup_debug.surface_id,
+            created_to_render_start_ms = now
+                .checked_sub(popup_debug.created_at)
+                .map(|delta| delta.as_secs_f64() * 1000.0),
+            commit_to_render_start_ms = popup_debug
+                .committed_at
+                .and_then(|commit| now.checked_sub(commit))
+                .map(|delta| delta.as_secs_f64() * 1000.0),
+            "xdg popup latency: render_if_needed start"
+        );
+    }
 
     trace!(
         backend_count = state.tty_backends.len(),
@@ -3464,11 +4696,7 @@ pub fn render_if_needed(
                     // sleep. Rebuild the surface instead of exiting the
                     // session; only a repeated reset storm propagates as
                     // fatal.
-                    reset_surface_after_commit_failure(
-                        state,
-                        node,
-                        crtc,
-                    )?;
+                    reset_surface_after_commit_failure(state, node, crtc)?;
                 }
                 RenderSurfaceOutcome::Processed => {
                     let output_name = state
@@ -3599,6 +4827,7 @@ render_elements! {
     Cursor=PointerRenderElement<GlesRenderer>,
     HdrEncode=crate::backend::hdr_pipeline::HdrEncodeElement,
     HdrCursor=crate::backend::hdr_cursor::PqCursorElement,
+    TransformedCursor=crate::backend::cursor_transform::TransformedCursorElement,
 }
 
 fn tty_render_element_name(element: &TtyRenderElements) -> &'static str {
@@ -3625,6 +4854,7 @@ fn tty_render_element_name(element: &TtyRenderElements) -> &'static str {
         TtyRenderElements::Cursor(_) => "Cursor",
         TtyRenderElements::HdrEncode(_) => "HdrEncode",
         TtyRenderElements::HdrCursor(_) => "HdrCursor",
+        TtyRenderElements::TransformedCursor(_) => "TransformedCursor",
         _ => "Generic",
     }
 }
@@ -3648,6 +4878,7 @@ fn render_output_capture_mirror(
     mirror: &mut Option<OutputCaptureMirror>,
     output: &Output,
     elements: &[TtyRenderElements],
+    clear_color: [f32; 4],
 ) -> OutputCaptureMirrorRenderResult {
     let Some(mode) = output.current_mode() else {
         return Ok(None);
@@ -3699,10 +4930,10 @@ fn render_output_capture_mirror(
                 0,
                 elements,
                 Color32F::new(
-                    CLEAR_COLOR[0],
-                    CLEAR_COLOR[1],
-                    CLEAR_COLOR[2],
-                    CLEAR_COLOR[3],
+                    clear_color[0],
+                    clear_color[1],
+                    clear_color[2],
+                    clear_color[3],
                 ),
             )?
             .states
@@ -3758,9 +4989,9 @@ impl<'a> ProfiledTtyRenderElement<'a> {
             TtyRenderElements::Backdrop(_)
             | TtyRenderElements::RelocatedBackdrop(_)
             | TtyRenderElements::TransformedBackdrop(_) => "tty-element-backdrop-draw",
-            TtyRenderElements::Cursor(_) | TtyRenderElements::HdrCursor(_) => {
-                "tty-element-cursor-draw"
-            }
+            TtyRenderElements::Cursor(_)
+            | TtyRenderElements::HdrCursor(_)
+            | TtyRenderElements::TransformedCursor(_) => "tty-element-cursor-draw",
             _ => "tty-element-generic-draw",
         };
         Self { inner, draw_label }
@@ -4292,6 +5523,10 @@ fn render_surface(
     {
         surface.last_decoration_refresh_at = Some(Instant::now());
     }
+    // This frame is about to be laid out: it should show where the pointer is now.
+    if redraw_state_at_entry == TtyRedrawState::Queued {
+        state.flush_pointer_dispatch();
+    }
     let mut motion_trace_frame_tick: Option<(f64, bool)> = None;
     // Frame-driven runtime work (kinetic scrolling, poll-driven animations) steps here, at
     // the time this frame will be shown, so the refresh below lays out exactly that step.
@@ -4483,8 +5718,7 @@ fn render_surface(
         let blink_visible = state.damage_blink_rects_for_output(&output).to_vec();
         let has_visible_x11_chrome = output_has_visible_x11_chrome(state, &output);
         let mut extra_damage = state.pending_decoration_damage.clone();
-        if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") && !extra_damage.is_empty()
-        {
+        if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") && !extra_damage.is_empty() {
             tracing::info!(
                 output = %output.name(),
                 pending_decoration_damage_count = extra_damage.len(),
@@ -4532,19 +5766,26 @@ fn render_surface(
     // Taken before the render so it names exactly the buffers this frame will sample (commits
     // cannot land in between: the loop is single-threaded). Stored on the surface once the
     // frame is actually submitted; see `SurfaceData::held_client_buffers`.
+    crate::backend::lock_scene::apply_pending();
     let held_client_buffers = if composition_all_windows.is_empty() {
         collect_client_buffers_for_hold(state, &output, &windows_top_to_bottom_for_output)
     } else {
         // Windows the plan picks by id are sampled too, possibly hidden ones.
         let selected = composition_plan.selected_window_ids();
         let mut windows = windows_top_to_bottom_for_output.clone();
-        windows.extend(composition_all_windows.iter().map(|(window, _)| window).filter(|window| {
-            !windows_top_to_bottom_for_output.contains(window)
-                && state
-                    .window_decorations
-                    .get(*window)
-                    .is_some_and(|decoration| selected.contains(&decoration.snapshot.id))
-        }).cloned());
+        windows.extend(
+            composition_all_windows
+                .iter()
+                .map(|(window, _)| window)
+                .filter(|window| {
+                    !windows_top_to_bottom_for_output.contains(window)
+                        && state
+                            .window_decorations
+                            .get(*window)
+                            .is_some_and(|decoration| selected.contains(&decoration.snapshot.id))
+                })
+                .cloned(),
+        );
         collect_client_buffers_for_hold(state, &output, &windows)
     };
     let captured_blink_damage = {
@@ -4605,7 +5846,7 @@ fn render_surface(
             surfaces,
             ..
         } = backend;
-        let (renderer, mut cross_gpu_scanout_renderer) = match render_backend {
+        let (renderer, cross_gpu_scanout_renderer) = match render_backend {
             Some(render_backend) => (&mut render_backend.renderer, Some(output_renderer)),
             None => (output_renderer, None),
         };
@@ -4647,6 +5888,7 @@ fn render_surface(
         // `TtyRenderElements::Cursor` list used by the DRM render and the
         // other capture queues.
         let mut cursor_pointer_elements: Vec<PointerRenderElement<GlesRenderer>> = Vec::new();
+        let mut cursor_hotspot: Option<Point<f64, Physical>> = None;
         let cursor_started_at = Instant::now();
 
         let pointer_pos = seat.get_pointer().unwrap().current_location();
@@ -4730,6 +5972,8 @@ fn render_surface(
                     .to_physical(scale)
                     .to_i32_round();
 
+                cursor_hotspot =
+                    Some(cursor_location.to_f64() + hotspot.to_f64().to_physical(scale));
                 cursor_pointer_elements.extend(
                     pointer_element.render_elements::<PointerRenderElement<GlesRenderer>>(
                         &mut *renderer,
@@ -4773,16 +6017,19 @@ fn render_surface(
         // to collapse the frame to one scanout-capable element, and HDR outputs
         // set `FrameFlags::empty()` before `render_frame` (nothing may bypass
         // the PQ encode pass), so plane promotion cannot happen on them at all.
-        let fullscreen_window = if composition_plan.has_default_windows() && !output_encoded {
+        //
+        // The stacking stays, though: the window still hides Top, the lower
+        // layers and the windows under it, it is just drawn through the normal
+        // path instead of as a bare surface. Input hit-testing follows the
+        // same stacking on every output (`output_has_topmost_fullscreen_window`);
+        // without it the bar showed over a fullscreen game while clicks went to
+        // the game.
+        let fullscreen_stack_window = if composition_plan.has_default_windows() {
             fullscreen_scanout_window(
                 space,
                 window_decorations,
                 &windows_top_to_bottom,
-                closing_snapshots_on_output(
-                    &closing_snapshots,
-                    output.name().as_str(),
-                    output_geo,
-                ),
+                closing_snapshots_on_output(&closing_snapshots, output.name().as_str(), output_geo),
                 &output,
                 output_geo,
                 scale,
@@ -4790,6 +6037,7 @@ fn render_surface(
         } else {
             None
         };
+        let fullscreen_window = fullscreen_stack_window.clone().filter(|_| !output_encoded);
         note_fullscreen_fast_path_transition(output.name().as_str(), fullscreen_window.is_some());
 
         let close_debug = crate::env_flag!("SHOJI_CLOSE_DEBUG");
@@ -4838,6 +6086,7 @@ fn render_surface(
             windows_top_to_bottom: &windows_top_to_bottom,
             all_windows_top_to_bottom: &composition_all_windows,
             fullscreen_window: fullscreen_window.as_ref(),
+            fullscreen_stack_window: fullscreen_stack_window.as_ref(),
             extra_damage: &mut extra_damage,
             newly_ready_initial_focus_window_ids: &mut newly_ready_initial_focus_window_ids,
             composition_windows: &mut composition_windows,
@@ -4867,7 +6116,9 @@ fn render_surface(
         if composition_windows.is_empty() {
             state.composition_windows.remove(output.name().as_str());
         } else {
-            state.composition_windows.insert(output.name(), composition_windows);
+            state
+                .composition_windows
+                .insert(output.name(), composition_windows);
         }
         let mut built = built?;
         for snapshot in live_window_snapshots
@@ -4937,6 +6188,25 @@ fn render_surface(
         }
         overlay_below_layers += content_elements.len();
         content_elements.extend(scene_elements);
+        let live_locker = session_lock_surface_for_output
+            .as_ref()
+            .is_some_and(crate::backend::lock_scene::locker_ready);
+        if state.session_lock_active {
+            content_elements = if live_locker {
+                crate::backend::lock_scene::background_elements(
+                    &mut *renderer,
+                    space,
+                    window_decorations,
+                    &output,
+                    scale,
+                )
+                .into_iter()
+                .map(TtyRenderElements::Window)
+                .collect()
+            } else {
+                Vec::new()
+            };
+        }
 
         let cursor_status_for_log = config_cursor_override
             .map(crate::cursor::CursorOverride::status)
@@ -4965,11 +6235,25 @@ fn render_surface(
             );
         }
         overlay_below_layers += content_for_capture.len();
+        // Locked content contains only explicitly selected roots. A dead
+        // locker leaves both the background and unlock overlays hidden.
         content_for_capture.extend(content_elements);
+        if !state.session_lock_active || live_locker {
+            state.output_overlays.render(
+                &mut *renderer,
+                &output,
+                (output_geo.size.w, output_geo.size.h),
+                scale,
+                &mut content_for_capture,
+                if state.session_lock_active {
+                    0
+                } else {
+                    overlay_below_layers
+                },
+                TtyRenderElements::Snapshot,
+            );
+        }
         if !state.session_lock_active {
-            state.output_overlays.render(&mut *renderer, &output,
-                (output_geo.size.w, output_geo.size.h), scale, &mut content_for_capture,
-                overlay_below_layers, TtyRenderElements::Snapshot);
             // Drag views: above everything but the cursor.
             let drag_elements = crate::backend::dnd::drag_elements(
                 &mut *renderer,
@@ -4981,16 +6265,14 @@ fn render_surface(
             );
             content_for_capture.splice(
                 0..0,
-                drag_elements
-                    .into_iter()
-                    .map(|element| match element {
-                        crate::backend::dnd::DragElement::Texture(element) => {
-                            TtyRenderElements::TransformedSnapshot(element)
-                        }
-                        crate::backend::dnd::DragElement::Backdrop(element) => {
-                            TtyRenderElements::TransformedDecoration(element)
-                        }
-                    }),
+                drag_elements.into_iter().map(|element| match element {
+                    crate::backend::dnd::DragElement::Texture(element) => {
+                        TtyRenderElements::TransformedSnapshot(element)
+                    }
+                    crate::backend::dnd::DragElement::Backdrop(element) => {
+                        TtyRenderElements::TransformedDecoration(element)
+                    }
+                }),
             );
         }
         // The element count for diagnostics — final elements is built below
@@ -5032,10 +6314,31 @@ fn render_surface(
 
         // Now wrap cursor elements into the unified TtyRenderElements list
         // used by the output capture paths and the DRM render.
-        let cursor_elements: Vec<TtyRenderElements> = cursor_pointer_elements
-            .into_iter()
-            .map(TtyRenderElements::Cursor)
-            .collect();
+        let transformed_cursor = match (state.config_cursor_transform, cursor_hotspot) {
+            (Some(transform), Some(hotspot)) => state
+                .cursor_transform_caches
+                .entry(output.name())
+                .or_default()
+                .render(
+                    &mut *renderer,
+                    &cursor_pointer_elements,
+                    scale,
+                    hotspot,
+                    &transform,
+                )
+                .unwrap_or_else(|err| {
+                    warn!(output = %output.name(), ?err, "cursor transform: drawing it untransformed");
+                    None
+                }),
+            _ => None,
+        };
+        let cursor_elements: Vec<TtyRenderElements> = match transformed_cursor {
+            Some(element) => vec![TtyRenderElements::TransformedCursor(element)],
+            None => cursor_pointer_elements
+                .into_iter()
+                .map(TtyRenderElements::Cursor)
+                .collect(),
+        };
         let cursor_visible = !cursor_elements.is_empty();
 
         let use_capture_mirror = screencopy_state.has_screencopy_for_output(&output)
@@ -5055,6 +6358,7 @@ fn render_surface(
                 &mut mirror,
                 &output,
                 &content_for_capture,
+                state.clear_color,
             ) {
                 Ok(Some((capture_element, display_element, render_states))) => {
                     mirrored_capture_content = Some(vec![capture_element]);
@@ -5135,12 +6439,7 @@ fn render_surface(
             .map(TtyRenderElements::Blink)
             .collect();
         let fps_overlay_elements: Vec<TtyRenderElements> = fps_counter
-            .render_elements(
-                &mut *renderer,
-                output.name().as_str(),
-                output_geo,
-                scale,
-            )
+            .render_elements(&mut *renderer, output.name().as_str(), output_geo, scale)
             .into_iter()
             .map(TtyRenderElements::Text)
             .collect();
@@ -5202,37 +6501,37 @@ fn render_surface(
                 } else {
                     Fourcc::Abgr8888
                 };
-                (crate::backend::hdr_pipeline::OutputEncoding::Icc(lut), format)
+                (
+                    crate::backend::hdr_pipeline::OutputEncoding::Icc(lut),
+                    format,
+                )
             }),
         };
         if let Some((encoding, intermediate_format)) = output_encoding {
-            let output_name = output
-                .name();
+            let output_name = output.name();
             // A cross-GPU output gets its frame as one texture from the render
             // GPU and cannot use planes of its own; it keeps the software cursor.
-            let hdr_cursor_elements = if surface.cross_gpu.is_none() && hdr_hardware_cursor_enabled() {
-                let cursor = elements
-                    .iter()
-                    .filter_map(|element| match element {
-                        TtyRenderElements::Cursor(cursor) => Some(cursor),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                state
-                    .hdr_cursor_caches
-                    .entry(output_name.clone())
-                    .or_default()
-                    .convert(&mut *renderer, &cursor, scale, &encoding)
-            } else {
-                None
-            };
+            let hdr_cursor_elements =
+                if surface.cross_gpu.is_none() && hdr_hardware_cursor_enabled() {
+                    let cursor = elements
+                        .iter()
+                        .filter_map(|element| match element {
+                            TtyRenderElements::Cursor(cursor) => Some(cursor),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    state
+                        .hdr_cursor_caches
+                        .entry(output_name.clone())
+                        .or_default()
+                        .convert(&mut *renderer, &cursor, scale, &encoding)
+                } else {
+                    None
+                };
             if hdr_cursor_elements.is_some() {
                 elements.retain(|element| !matches!(element, TtyRenderElements::Cursor(_)));
             }
-            let mut pipeline = state.hdr_pipelines
-                .remove(
-                    &output_name
-                );
+            let mut pipeline = state.hdr_pipelines.remove(&output_name);
             // The scene's renderer, i.e. the render GPU's for a cross-GPU output:
             // the element textures live there.
             match crate::backend::hdr_pipeline::render_hdr_pipeline(
@@ -5240,15 +6539,11 @@ fn render_surface(
                 &mut pipeline,
                 &output,
                 &elements,
-                CLEAR_COLOR,
+                state.clear_color,
                 encoding,
                 intermediate_format,
             ) {
-                Ok(
-                    Some(
-                        (encode_element, stage1_states)
-                    )
-                ) => {
+                Ok(Some((encode_element, stage1_states))) => {
                     elements = hdr_cursor_elements
                         .into_iter()
                         .flatten()
@@ -5262,12 +6557,8 @@ fn render_surface(
                     // as presented on this output.
                     hdr_stage1_states = Some(stage1_states);
                 }
-                Ok(
-                    None
-                ) => {}
-                Err(
-                    err
-                ) => {
+                Ok(None) => {}
+                Err(err) => {
                     // Fall through with the raw element list: the frame shows
                     // unconverted colors but stays visible.
                     warn!(
@@ -5277,21 +6568,11 @@ fn render_surface(
                     );
                 }
             }
-            if let Some(
-                pipeline
-            ) = pipeline {
-                state.hdr_pipelines
-                    .insert(
-                        output_name,
-                        pipeline,
-                    );
+            if let Some(pipeline) = pipeline {
+                state.hdr_pipelines.insert(output_name, pipeline);
             }
         } else {
-            state.hdr_pipelines
-                .remove(
-                    output.name()
-                        .as_str()
-                );
+            state.hdr_pipelines.remove(output.name().as_str());
             state.hdr_cursor_caches.remove(output.name().as_str());
         }
 
@@ -5312,7 +6593,7 @@ fn render_surface(
         let frame_clear_color: [f32; 4] = if fullscreen_window.is_some() {
             [0.0, 0.0, 0.0, 1.0]
         } else {
-            CLEAR_COLOR
+            state.clear_color
         };
         // An async page flip may only touch the primary plane; changing the cursor plane in the
         // same commit is rejected by the kernel. Match Hyprland's policy and block tearing while
@@ -5363,6 +6644,14 @@ fn render_surface(
         if overlay_planes_disabled() {
             frame_flags = frame_flags.difference(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
         }
+        // A cross-GPU frame is composited on the render GPU already: the one buffer the
+        // output's GPU scans out is ours, never a client's, so the setting would only add a copy.
+        if cross_gpu_scanout_renderer.is_none() || surface.cross_gpu.is_none() {
+            frame_flags = with_direct_scanout_setting(
+                frame_flags,
+                state.runtime_output_configs.get(output.name().as_str()),
+            );
+        }
         if fullscreen_overlay_visible {
             frame_flags = frame_flags.difference(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY);
         }
@@ -5386,171 +6675,188 @@ fn render_surface(
         // cursor motion even when both the game and the output are otherwise running fast.
         let mut fullscreen_root_buffer_details = None;
         let render_frame_result: Result<TtyRenderFrameResult, Box<dyn std::error::Error>> =
-            if let Some(scanout_renderer) = cross_gpu_scanout_renderer.as_deref_mut()
-                && let Some(target) = surface.cross_gpu.as_mut()
-        {
-            timescope::scope!("tty render_frame cross-gpu");
-            render_cross_gpu_frame(
-                target,
-                renderer,
-                scanout_renderer,
-                &mut surface.drm_output,
-                &output,
-                &elements,
-                frame_clear_color.into(),
-                frame_flags,
-            )
-        } else {
-            timescope::scope!("tty render_frame");
-            crate::backend::shader_effect::with_gpu_timing_renderer_span(
-                &mut *renderer,
-                "tty-render-frame",
-                (output_geo.size.w, output_geo.size.h),
-                |renderer| {
-                    if direct_scanout_debug_enabled()
-                        && let Some(root_id) = fullscreen_root_element_id.as_ref()
-                        && let Some(element) =
-                            elements.iter().find(|element| element.id() == root_id)
+            match &mut surface.target {
+                SurfaceTarget::Headless(headless) => {
+                    timescope::scope!("tty render_frame headless");
+                    headless.render_frame(&output, &elements)
+                }
+                SurfaceTarget::Drm(drm_output) => {
+                    if let Some(scanout_renderer) = cross_gpu_scanout_renderer
+                        && let Some(target) = surface.cross_gpu.as_mut()
                     {
-                        let src = element.src();
-                        let geometry = element.geometry(scale);
-                        let transform = element.transform();
-                        let storage =
-                            describe_underlying_storage(element.underlying_storage(renderer));
-                        fullscreen_root_buffer_details = Some(format!(
-                            "element={} id={:?} src={src:?} geometry={geometry:?} \
-                         transform={transform:?} storage=[{storage}]",
-                            tty_render_element_name(element),
-                            element.id(),
-                        ));
-                    }
-                    if crate::backend::shader_effect::gpu_element_timing_debug_enabled() {
-                        let profiled_elements = elements
-                            .iter()
-                            .map(ProfiledTtyRenderElement::new)
-                            .collect::<Vec<_>>();
-                        surface
-                            .drm_output
-                            .render_frame(
-                                renderer,
-                                &profiled_elements,
-                                frame_clear_color,
-                                frame_flags,
-                            )
-                            .map(|result| {
-                                // NVIDIA: IN_FENCE_FD is broken on nvidia-drm (see
-                                // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622),
-                                // so smithay cannot attach a fence to the atomic commit. When
-                                // needs_sync() is true the page flip would be submitted before
-                                // the GPU finishes rendering, causing the display to scan out a
-                                // partially-rendered buffer and producing visible microstutter
-                                // during scroll/animation. Block on the swapchain sync point
-                                // manually before queue_frame commits the flip.
-                                if result.needs_sync()
-                                    && let PrimaryPlaneElement::Swapchain(ref element) =
-                                        result.primary_element
-                                    {
-                                        let _ = element.sync.wait();
-                                    }
-                                let primary_scanout = matches!(
-                                    result.primary_element,
-                                    PrimaryPlaneElement::Element(_)
-                                );
-                                let primary_plane_kind = match &result.primary_element {
-                                    PrimaryPlaneElement::Element(_) => "element",
-                                    PrimaryPlaneElement::Swapchain(_) => "swapchain",
-                                };
-                                let overlay_details = if direct_scanout_debug_enabled() {
-                                    result
-                                        .overlay_elements
-                                        .iter()
-                                        .map(|element| {
-                                            format!(
-                                                "id={:?} geo={:?} alpha={:.3}",
-                                                element.id(),
-                                                element.geometry(scale),
-                                                element.alpha(),
-                                            )
-                                        })
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-                                TtyRenderFrameResult {
-                                    is_empty: result.is_empty,
-                                    primary_scanout,
-                                    primary_plane_kind,
-                                    overlay_plane_count: result.overlay_elements.len(),
-                                    overlay_details,
-                                    cursor_plane_assigned: result.cursor_element.is_some(),
-                                    states: result.states,
-                                }
-                            })
+                        timescope::scope!("tty render_frame cross-gpu");
+                        render_cross_gpu_frame(
+                            target,
+                            renderer,
+                            scanout_renderer,
+                            drm_output,
+                            &output,
+                            &elements,
+                            frame_clear_color.into(),
+                            frame_flags,
+                        )
                     } else {
-                        surface
-                            .drm_output
-                            .render_frame(renderer, &elements, frame_clear_color, frame_flags)
-                            .map(|result| {
-                                // NVIDIA: IN_FENCE_FD is broken on nvidia-drm (see
-                                // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622),
-                                // so smithay cannot attach a fence to the atomic commit. When
-                                // needs_sync() is true the page flip would be submitted before
-                                // the GPU finishes rendering, causing the display to scan out a
-                                // partially-rendered buffer and producing visible microstutter
-                                // during scroll/animation. Block on the swapchain sync point
-                                // manually before queue_frame commits the flip.
-                                if result.needs_sync()
-                                    && let PrimaryPlaneElement::Swapchain(ref element) =
-                                        result.primary_element
-                                    {
-                                        let _ = element.sync.wait();
-                                    }
-                                let primary_scanout = matches!(
-                                    result.primary_element,
-                                    PrimaryPlaneElement::Element(_)
-                                );
-                                let primary_plane_kind = match &result.primary_element {
-                                    PrimaryPlaneElement::Element(_) => "element",
-                                    PrimaryPlaneElement::Swapchain(_) => "swapchain",
-                                };
-                                let overlay_details = if direct_scanout_debug_enabled() {
-                                    result
-                                        .overlay_elements
-                                        .iter()
-                                        .map(|element| {
-                                            format!(
-                                                "id={:?} geo={:?} alpha={:.3}",
-                                                element.id(),
-                                                element.geometry(scale),
-                                                element.alpha(),
-                                            )
-                                        })
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-                                TtyRenderFrameResult {
-                                    is_empty: result.is_empty,
-                                    primary_scanout,
-                                    primary_plane_kind,
-                                    overlay_plane_count: result.overlay_elements.len(),
-                                    overlay_details,
-                                    cursor_plane_assigned: result.cursor_element.is_some(),
-                                    states: result.states,
+                        timescope::scope!("tty render_frame");
+                        crate::backend::shader_effect::with_gpu_timing_renderer_span(
+                            &mut *renderer,
+                            "tty-render-frame",
+                            (output_geo.size.w, output_geo.size.h),
+                            |renderer| {
+                                if direct_scanout_debug_enabled()
+                                    && let Some(root_id) = fullscreen_root_element_id.as_ref()
+                                    && let Some(element) =
+                                        elements.iter().find(|element| element.id() == root_id)
+                                {
+                                    let src = element.src();
+                                    let geometry = element.geometry(scale);
+                                    let transform = element.transform();
+                                    let storage = describe_underlying_storage(
+                                        element.underlying_storage(renderer),
+                                    );
+                                    fullscreen_root_buffer_details = Some(format!(
+                                        "element={} id={:?} src={src:?} geometry={geometry:?} \
+                         transform={transform:?} storage=[{storage}]",
+                                        tty_render_element_name(element),
+                                        element.id(),
+                                    ));
                                 }
-                            })
+                                if crate::backend::shader_effect::gpu_element_timing_debug_enabled()
+                                {
+                                    let profiled_elements = elements
+                                        .iter()
+                                        .map(ProfiledTtyRenderElement::new)
+                                        .collect::<Vec<_>>();
+                                    drm_output
+                                        .render_frame(
+                                            renderer,
+                                            &profiled_elements,
+                                            frame_clear_color,
+                                            frame_flags,
+                                        )
+                                        .map(|result| {
+                                            // NVIDIA: IN_FENCE_FD is broken on nvidia-drm (see
+                                            // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622),
+                                            // so smithay cannot attach a fence to the atomic commit. When
+                                            // needs_sync() is true the page flip would be submitted before
+                                            // the GPU finishes rendering, causing the display to scan out a
+                                            // partially-rendered buffer and producing visible microstutter
+                                            // during scroll/animation. Block on the swapchain sync point
+                                            // manually before queue_frame commits the flip.
+                                            if result.needs_sync()
+                                                && let PrimaryPlaneElement::Swapchain(ref element) =
+                                                    result.primary_element
+                                            {
+                                                let _ = element.sync.wait();
+                                            }
+                                            let primary_scanout = matches!(
+                                                result.primary_element,
+                                                PrimaryPlaneElement::Element(_)
+                                            );
+                                            let primary_plane_kind = match &result.primary_element {
+                                                PrimaryPlaneElement::Element(_) => "element",
+                                                PrimaryPlaneElement::Swapchain(_) => "swapchain",
+                                            };
+                                            let overlay_details = if direct_scanout_debug_enabled()
+                                            {
+                                                result
+                                                    .overlay_elements
+                                                    .iter()
+                                                    .map(|element| {
+                                                        format!(
+                                                            "id={:?} geo={:?} alpha={:.3}",
+                                                            element.id(),
+                                                            element.geometry(scale),
+                                                            element.alpha(),
+                                                        )
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            TtyRenderFrameResult {
+                                                is_empty: result.is_empty,
+                                                primary_scanout,
+                                                primary_plane_kind,
+                                                overlay_plane_count: result.overlay_elements.len(),
+                                                overlay_details,
+                                                cursor_plane_assigned: result
+                                                    .cursor_element
+                                                    .is_some(),
+                                                states: result.states,
+                                                cross_gpu_pending: None,
+                                            }
+                                        })
+                                } else {
+                                    drm_output
+                                        .render_frame(
+                                            renderer,
+                                            &elements,
+                                            frame_clear_color,
+                                            frame_flags,
+                                        )
+                                        .map(|result| {
+                                            // NVIDIA: IN_FENCE_FD is broken on nvidia-drm (see
+                                            // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622),
+                                            // so smithay cannot attach a fence to the atomic commit. When
+                                            // needs_sync() is true the page flip would be submitted before
+                                            // the GPU finishes rendering, causing the display to scan out a
+                                            // partially-rendered buffer and producing visible microstutter
+                                            // during scroll/animation. Block on the swapchain sync point
+                                            // manually before queue_frame commits the flip.
+                                            if result.needs_sync()
+                                                && let PrimaryPlaneElement::Swapchain(ref element) =
+                                                    result.primary_element
+                                            {
+                                                let _ = element.sync.wait();
+                                            }
+                                            let primary_scanout = matches!(
+                                                result.primary_element,
+                                                PrimaryPlaneElement::Element(_)
+                                            );
+                                            let primary_plane_kind = match &result.primary_element {
+                                                PrimaryPlaneElement::Element(_) => "element",
+                                                PrimaryPlaneElement::Swapchain(_) => "swapchain",
+                                            };
+                                            let overlay_details = if direct_scanout_debug_enabled()
+                                            {
+                                                result
+                                                    .overlay_elements
+                                                    .iter()
+                                                    .map(|element| {
+                                                        format!(
+                                                            "id={:?} geo={:?} alpha={:.3}",
+                                                            element.id(),
+                                                            element.geometry(scale),
+                                                            element.alpha(),
+                                                        )
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            TtyRenderFrameResult {
+                                                is_empty: result.is_empty,
+                                                primary_scanout,
+                                                primary_plane_kind,
+                                                overlay_plane_count: result.overlay_elements.len(),
+                                                overlay_details,
+                                                cursor_plane_assigned: result
+                                                    .cursor_element
+                                                    .is_some(),
+                                                states: result.states,
+                                                cross_gpu_pending: None,
+                                            }
+                                        })
+                                }
+                            },
+                        )
+                        .map_err(Into::into)
                     }
-                },
-            )
-            .map_err(Into::into)
-        };
-        let result = match render_frame_result {
-            Ok(
-                result,
-            ) => result,
-            Err(
-                err,
-            ) => {
+                }
+            };
+        let mut result = match render_frame_result {
+            Ok(result) => result,
+            Err(err) => {
                 if error_chain_has_drm_test_failed(err.as_ref())
                     || error_chain_has_rejected_commit(err.as_ref())
                     || error_chain_has_busy_commit(err.as_ref())
@@ -5560,9 +6866,7 @@ fn render_surface(
                         ?err,
                         "tty render_frame was rejected by the kernel; requesting surface reset",
                     );
-                    return Ok(
-                        RenderSurfaceOutcome::CommitFailed,
-                    );
+                    return Ok(RenderSurfaceOutcome::CommitFailed);
                 }
                 return Err(err);
             }
@@ -5775,6 +7079,27 @@ fn render_surface(
                 &source_states,
             );
         }
+        // A transformed cursor reaches the frame as one element of its own, so
+        // the client cursor surface it was drawn from counts as presented with
+        // it; otherwise the surface loses this output as its primary one and
+        // its frame callbacks fall to the 1s throttle.
+        if let Some(cursor_states) =
+            state
+                .cursor_transform_caches
+                .get(&output.name())
+                .and_then(|cache| {
+                    cache.presented_source_states(
+                        effective_render_states_storage
+                            .as_ref()
+                            .unwrap_or(&result.states),
+                    )
+                })
+        {
+            crate::backend::composition::merge_presented_states(
+                effective_render_states_storage.get_or_insert_with(|| result.states.clone()),
+                &cursor_states,
+            );
+        }
         if let Some(targets) = state.composition_targets.get_mut(&output.name()) {
             targets.update_presentation(
                 composition_states,
@@ -5888,15 +7213,21 @@ fn render_surface(
             // Deferred submission (cursor freshness): hold the rendered frame
             // — it stays staged inside the DrmCompositor as `next_frame` —
             // until the commit deadline, so the cursor plane carries the
-            // freshest pointer position when it finally flies. The hold only
+            // freshest pointer position when it finally flies (under VRR,
+            // past the deadline, until the input that came in meanwhile is
+            // handled; see `HeldSubmit`). The hold only
             // buys cursor freshness, so it is gated on the pointer actually
             // moving; a render that finishes past the deadline (or when the
             // gate is off) submits immediately below, exactly as before.
             // `frame_pending`/`WaitingForVBlank` are set for both paths, so
             // the existing throttling treats the held frame as in-flight and
             // the cursor fast path patches it instead of committing.
+            // A cross-GPU frame still on the render GPU is held like a deferred one, and
+            // staged and submitted by `finish_cross_gpu_frame`.
+            let cross_gpu_pending = result.cross_gpu_pending.take();
             let mut deferred = false;
             if !rendering_ahead
+                && cross_gpu_pending.is_none()
                 && !should_tear
                 && cursor_fast_path_enabled()
                 && result.cursor_plane_assigned
@@ -5905,28 +7236,10 @@ fn render_surface(
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
             {
                 let now = Duration::from(state.clock.now());
-                if let Some(deadline) = commit_deadline(surface, now)
-                    && deadline > now
-                {
+                if let Some(hold) = held_submit(surface.vrr, commit_deadline(surface, now), now) {
                     let generation = surface.deferred_submit_generation.wrapping_add(1);
                     surface.deferred_submit_generation = generation;
-                    let callback_loop_handle = loop_handle.clone();
-                    if loop_handle
-                        .insert_source(Timer::from_duration(deadline - now), move |_, _, state| {
-                            submit_deferred_frame(
-                                state,
-                                &callback_loop_handle,
-                                node,
-                                crtc,
-                                generation,
-                                true,
-                            );
-                            TimeoutAction::Drop
-                        })
-                        .is_ok()
-                    {
-                        deferred = true;
-                    }
+                    deferred = arm_held_submit(loop_handle, node, crtc, generation, hold);
                 }
             }
             if rendering_ahead {
@@ -5938,7 +7251,11 @@ fn render_surface(
                         .map(|(anchor_mono, _, _)| anchor_mono),
                     frame_target: frame_time,
                 });
-            } else if deferred {
+            } else if deferred || cross_gpu_pending.is_some() {
+                if cross_gpu_pending.is_some() {
+                    surface.deferred_submit_generation =
+                        surface.deferred_submit_generation.wrapping_add(1);
+                }
                 surface.deferred_submit = Some(DeferredSubmit {
                     feedback: output_presentation_feedback,
                     total_cpu_elapsed,
@@ -5947,31 +7264,20 @@ fn render_surface(
                     frame_target: frame_time,
                 });
             } else {
-                // Even without the hold (late render or gate off), re-patch
-                // the staged cursor position right before submission: the
-                // render sampled the pointer at its start, and a heavy render
-                // leaves that several milliseconds stale by now.
-                if cursor_fast_path_enabled()
-                    && result.cursor_plane_assigned
-                    && !should_tear
-                    && output_geo.to_f64().contains(pointer_pos)
-                {
-                    let cursor_location = (pointer_pos
-                        - output_geo.loc.to_f64()
-                        - surface.last_cursor_hotspot.to_f64())
-                    .to_physical(scale)
-                    .to_i32_round();
-                    let _ = surface.drm_output.update_cursor_position(cursor_location, None);
-                }
                 // `should_tear` selects an immediate (async) page flip when the fullscreen
                 // direct-scanout tearing fast path is active, and a normal vblank-synced flip
                 // otherwise. See `should_tear` / the tearing fast-path block above.
                 {
                     timescope::scope!("tty queue_frame");
-                    if let Err(err) = surface
-                        .drm_output
-                        .queue_frame_tearing(Some(output_presentation_feedback), should_tear)
-                    {
+                    let queued = match &mut surface.target {
+                        SurfaceTarget::Drm(drm_output) => drm_output
+                            .queue_frame_tearing(Some(output_presentation_feedback), should_tear),
+                        SurfaceTarget::Headless(headless) => {
+                            headless.queue_frame(output_presentation_feedback);
+                            Ok(())
+                        }
+                    };
+                    if let Err(err) = queued {
                         if error_chain_has_permission_denied(&err) {
                             warn!(
                                 output = %output.name(),
@@ -6003,9 +7309,7 @@ fn render_surface(
                                 ?err,
                                 "tty queue_frame was rejected by the kernel; requesting surface reset",
                             );
-                            return Ok(
-                                RenderSurfaceOutcome::CommitFailed,
-                            );
+                            return Ok(RenderSurfaceOutcome::CommitFailed);
                         }
                         return Err(Box::new(err));
                     }
@@ -6034,7 +7338,25 @@ fn render_surface(
                     });
                 }
                 surface.queued_at = Some(queue_started_at);
+                // smithay retries a rejected async flip as a synced one; that rare
+                // frame then reports its event's arrival instead of the vblank.
+                surface.async_flip_in_flight = should_tear;
                 surface.queued_cpu_duration = total_cpu_elapsed;
+            }
+            surface.cross_gpu_staging = None;
+            if let Some(sync) = cross_gpu_pending {
+                surface.cross_gpu_staging_generation =
+                    surface.cross_gpu_staging_generation.wrapping_add(1);
+                let generation = surface.cross_gpu_staging_generation;
+                surface.cross_gpu_staging = Some(CrossGpuStaging {
+                    generation,
+                    ahead: rendering_ahead,
+                    deferred_generation: surface.deferred_submit_generation,
+                    clear_color: frame_clear_color.into(),
+                    frame_flags,
+                    flip_done: None,
+                });
+                schedule_cross_gpu_staging(loop_handle, node, crtc, generation, sync);
             }
             surface.frame_pending = true;
             surface.in_flight_frame_target = Some(frame_time);
@@ -6132,23 +7454,23 @@ fn render_surface(
                     redraw_needed: true,
                 };
             } else {
-            let generation = surface.frame_callback_timer_generation.wrapping_add(1);
-            surface.frame_callback_timer_generation = generation;
-            surface.redraw_state = TtyRedrawState::WaitingForEstimatedVBlank {
-                queued: false,
-                generation,
-            };
-            if animation_gap_debug_enabled() {
-                info!(
-                    output = %output.name(),
+                let generation = surface.frame_callback_timer_generation.wrapping_add(1);
+                surface.frame_callback_timer_generation = generation;
+                surface.redraw_state = TtyRedrawState::WaitingForEstimatedVBlank {
+                    queued: false,
                     generation,
-                    frame_duration_ms = surface.frame_duration.as_secs_f64() * 1000.0,
-                    frame_callback_timer_armed = surface.frame_callback_timer_armed,
-                    next_frame_target = ?surface.next_frame_target,
-                    "animation gap: tty estimated-vblank armed"
-                );
-            }
-            schedule_estimated_vblank_callback(loop_handle, state, node, crtc, frame_time);
+                };
+                if animation_gap_debug_enabled() {
+                    info!(
+                        output = %output.name(),
+                        generation,
+                        frame_duration_ms = surface.frame_duration.as_secs_f64() * 1000.0,
+                        frame_callback_timer_armed = surface.frame_callback_timer_armed,
+                        next_frame_target = ?surface.next_frame_target,
+                        "animation gap: tty estimated-vblank armed"
+                    );
+                }
+                schedule_estimated_vblank_callback(loop_handle, state, node, crtc, frame_time);
             }
         }
 
@@ -6459,7 +7781,11 @@ fn window_surface_source_elements_for_window(
         window_render::surface_elements(window, renderer, physical_location, output_scale, alpha)
     } else {
         window_render::root_surface_elements(
-            window, renderer, physical_location, output_scale, alpha,
+            window,
+            renderer,
+            physical_location,
+            output_scale,
+            alpha,
         )
     };
     unclipped_window_surface_elements(window, renderer, elements, output_scale, visual)
@@ -6485,9 +7811,8 @@ fn subsurface_groups_for_window(
     let smithay::desktop::WindowSurface::Wayland(surface) = window.underlying_surface() else {
         return SubsurfaceGroups::default();
     };
-    let root_id = smithay::backend::renderer::element::Id::from_wayland_resource(
-        surface.wl_surface(),
-    );
+    let root_id =
+        smithay::backend::renderer::element::Id::from_wayland_resource(surface.wl_surface());
     let mut elements =
         window_render::surface_elements(window, renderer, physical_location, output_scale, alpha);
     // Paint order puts subsurfaces placed above the root before it. Without a root buffer
@@ -6596,7 +7921,12 @@ fn subsurface_effect_elements(
         group,
     )
     .inspect_err(|error| {
-        warn!(window_id, placement, ?error, "failed to build subsurface window effect");
+        warn!(
+            window_id,
+            placement,
+            ?error,
+            "failed to build subsurface window effect"
+        );
     })
 }
 
@@ -6776,13 +8106,9 @@ fn ssd_popup_scene_elements(
                     Relocate::Relative,
                 ))
             }
-            decoration::PopupSceneElement::Texture(element) => {
-                TtyRenderElements::RelocatedText(RelocateRenderElement::from_element(
-                    element,
-                    root_origin,
-                    Relocate::Relative,
-                ))
-            }
+            decoration::PopupSceneElement::Texture(element) => TtyRenderElements::RelocatedText(
+                RelocateRenderElement::from_element(element, root_origin, Relocate::Relative),
+            ),
         }));
     }
     elements
@@ -7712,6 +9038,56 @@ fn window_effect_elements(
         effect,
         frame_shape,
         window_elements,
+    )
+}
+
+/// A `behind` / `behindRootSurface` effect that reads only `backdropSource()`, resolved from
+/// the framebuffer under the window when it is drawn. The capture path would hand it the
+/// window's own pixels as the backdrop, drawing a translucent window a second time behind
+/// itself.
+#[allow(clippy::too_many_arguments)]
+fn window_backdrop_effect_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut crate::backend::shader_effect::ShaderEffectElementState,
+    output_geo: smithay::utils::Rectangle<i32, Logical>,
+    scale: smithay::utils::Scale<f64>,
+    window_rect: crate::ssd::LogicalRect,
+    effect: &crate::ssd::WindowEffectSlot,
+    frame_shape: crate::backend::shader_effect::NodeEffectShape,
+    alpha: f32,
+) -> Result<Vec<TtyRenderElements>, crate::backend::shader_effect::ShaderEffectError> {
+    let rect = expand_logical_rect(window_rect, effect.outsets);
+    if rect.width <= 0 || rect.height <= 0 {
+        return Ok(Vec::new());
+    }
+    // Re-run every frame, as for layers; otherwise only a change under the window does.
+    if matches!(
+        effect.effect.invalidate_policy(),
+        crate::ssd::EffectInvalidationPolicy::Always
+    ) {
+        state.invalidate();
+    }
+    let frame = frame_shape.effect_frame(
+        Some(effect_frame_rect_in_texture(rect, window_rect, scale)),
+        scale.x,
+    );
+    Ok(
+        crate::backend::shader_effect::framebuffer_backdrop_element_for_window_effect(
+            renderer,
+            state,
+            rect,
+            frame,
+            effect.effect.clone(),
+            output_geo,
+            scale,
+            alpha,
+        )?
+        .map(|element| {
+            vec![TtyRenderElements::Decoration(
+                decoration::DecorationSceneElements::Backdrop(element),
+            )]
+        })
+        .unwrap_or_default(),
     )
 }
 
@@ -9528,14 +10904,16 @@ fn collect_backdrop_item_damage(
                 windows.iter().cloned(),
                 window_source_damage,
             )),
-            BackdropItem::Layers { surfaces, upper } => entries.extend(collect_layer_source_damage(
-                surfaces.iter().cloned(),
-                if *upper {
-                    upper_layer_source_damage
-                } else {
-                    lower_layer_source_damage
-                },
-            )),
+            BackdropItem::Layers { surfaces, upper } => {
+                entries.extend(collect_layer_source_damage(
+                    surfaces.iter().cloned(),
+                    if *upper {
+                        upper_layer_source_damage
+                    } else {
+                        lower_layer_source_damage
+                    },
+                ))
+            }
             BackdropItem::Composited(_) => {}
         }
     }
@@ -9562,7 +10940,11 @@ fn backdrop_items_capture_scene(
     let mut scene = Vec::new();
     for item in items {
         match item {
-            BackdropItem::Windows { windows, output_origin, force_visible } => {
+            BackdropItem::Windows {
+                windows,
+                output_origin,
+                force_visible,
+            } => {
                 for window in windows {
                     if let Ok(mut elements) = window_scene_elements_for_capture(
                         renderer,
@@ -9595,10 +10977,12 @@ fn backdrop_items_capture_scene(
                 }
             }
             BackdropItem::Composited(composited) => {
-                scene.push(match composited.capture_element(renderer, capture_origin_physical, scale) {
-                    CompositedElement::Texture(element) => TtyRenderElements::Snapshot(element),
-                    CompositedElement::Solid(element) => TtyRenderElements::Blink(element),
-                });
+                scene.push(
+                    match composited.capture_element(renderer, capture_origin_physical, scale) {
+                        CompositedElement::Texture(element) => TtyRenderElements::Snapshot(element),
+                        CompositedElement::Solid(element) => TtyRenderElements::Blink(element),
+                    },
+                );
             }
         }
     }
@@ -9789,7 +11173,7 @@ fn configured_background_effect_elements_for_layer(
         .hash(&mut hasher);
     let signature = hasher.finish();
     let source_damage_hit = crate::backend::shader_effect::source_damage_intersects_rect(
-        &backdrop_effect,
+        backdrop_effect,
         smithay::utils::Rectangle::new(
             smithay::utils::Point::from((effect_rect.x, effect_rect.y)),
             (effect_rect.width, effect_rect.height).into(),
@@ -9812,58 +11196,55 @@ fn configured_background_effect_elements_for_layer(
             .get(&stable_key)
             .filter(|existing| existing.signature == signature)
             .cloned()
-        {
-            for rect in rects {
-                let rect_key = format!(
-                    "{}:{}:{}:{}:{}",
-                    stable_key, rect.x, rect.y, rect.width, rect.height
+    {
+        for rect in rects {
+            let rect_key = format!(
+                "{}:{}:{}:{}:{}",
+                stable_key, rect.x, rect.y, rect.width, rect.height
+            );
+            let rect_local = smithay::utils::Rectangle::new(
+                smithay::utils::Point::from((rect.x - output_geo.loc.x, rect.y - output_geo.loc.y)),
+                (rect.width, rect.height).into(),
+            );
+            if crate::env_flag!("SHOJI_FIREFOX_BACKDROP_DEBUG") {
+                tracing::info!(
+                    layer_surface = ?layer_surface.wl_surface().id(),
+                    output = %output.name(),
+                    rect = ?rect,
+                    rect_local = ?rect_local,
+                    captured_local_rect = ?captured_local_rect,
+                    from_cache = true,
+                    "backdrop debug: layer effect element"
                 );
-                let rect_local = smithay::utils::Rectangle::new(
-                    smithay::utils::Point::from((
-                        rect.x - output_geo.loc.x,
-                        rect.y - output_geo.loc.y,
-                    )),
-                    (rect.width, rect.height).into(),
-                );
-                if crate::env_flag!("SHOJI_FIREFOX_BACKDROP_DEBUG") {
-                    tracing::info!(
-                        layer_surface = ?layer_surface.wl_surface().id(),
-                        output = %output.name(),
-                        rect = ?rect,
-                        rect_local = ?rect_local,
-                        captured_local_rect = ?captured_local_rect,
-                        from_cache = true,
-                        "backdrop debug: layer effect element"
-                    );
-                }
-                elements.push(TtyRenderElements::Backdrop(
-                    crate::backend::shader_effect::backdrop_shader_element(
-                        renderer,
-                        existing
-                            .sub_elements
-                            .get(&rect_key)
-                            .map(|entry| entry.id.clone())
-                            .unwrap_or_else(smithay::backend::renderer::element::Id::new),
-                        existing
-                            .sub_elements
-                            .get(&rect_key)
-                            .map(|entry| entry.commit_counter)
-                            .unwrap_or_default(),
-                        existing.texture.clone(),
-                        rect_local,
-                        rect_local,
-                        captured_local_rect,
-                        &backdrop_effect,
-                        alpha,
-                        scale.x as f32,
-                        None,
-                        0.0,
-                        format!("layer-top:{}:{}", output.name(), rect_key),
-                    )?,
-                ));
             }
-            return Ok(elements);
+            elements.push(TtyRenderElements::Backdrop(
+                crate::backend::shader_effect::backdrop_shader_element(
+                    renderer,
+                    existing
+                        .sub_elements
+                        .get(&rect_key)
+                        .map(|entry| entry.id.clone())
+                        .unwrap_or_else(smithay::backend::renderer::element::Id::new),
+                    existing
+                        .sub_elements
+                        .get(&rect_key)
+                        .map(|entry| entry.commit_counter)
+                        .unwrap_or_default(),
+                    existing.texture.clone(),
+                    rect_local,
+                    rect_local,
+                    captured_local_rect,
+                    backdrop_effect,
+                    alpha,
+                    scale.x as f32,
+                    None,
+                    0.0,
+                    format!("layer-top:{}:{}", output.name(), rect_key),
+                )?,
+            ));
         }
+        return Ok(elements);
+    }
     let backdrop_texture = if backdrop_effect.uses_backdrop_input() {
         let mut backdrop_scene: Vec<TtyRenderElements> = Vec::new();
         // Upper layers below this one render above every toplevel window, so
@@ -9951,8 +11332,7 @@ fn configured_background_effect_elements_for_layer(
         )?;
         // The signature (element ids, commit counters, geometry) is what
         // `renderToIfDirty({ dependsOn: [layerSource()] })` compares.
-        let signature =
-            crate::backend::snapshot::render_element_scene_signature(&scene, scale);
+        let signature = crate::backend::snapshot::render_element_scene_signature(&scene, scale);
         capture_scene_texture_for_effect(
             renderer,
             "tty-layer-top-source",
@@ -9964,7 +11344,9 @@ fn configured_background_effect_elements_for_layer(
     } else {
         None
     };
-    let layer_source_signature = layer_source_capture.as_ref().map(|(_, signature)| *signature);
+    let layer_source_signature = layer_source_capture
+        .as_ref()
+        .map(|(_, signature)| *signature);
     let layer_source_texture = layer_source_capture.map(|(texture, _)| texture);
     // Layer source capture can legitimately come up empty (first frame after
     // the surface maps, zero-sized geometry during animations, capture
@@ -10006,7 +11388,7 @@ fn configured_background_effect_elements_for_layer(
             input_size,
             sample_region,
             output_size,
-            &backdrop_effect,
+            backdrop_effect,
             crate::backend::shader_effect::EffectFrame::plain(None, scale.x),
         )?
     } else {
@@ -10018,7 +11400,7 @@ fn configured_background_effect_elements_for_layer(
             input_size,
             sample_region,
             output_size,
-            &backdrop_effect,
+            backdrop_effect,
             crate::backend::shader_effect::EffectFrame::plain(None, scale.x),
         )?
     };
@@ -10121,7 +11503,7 @@ fn configured_background_effect_elements_for_layer(
                 rect_local,
                 rect_local,
                 captured_local_rect,
-                &backdrop_effect,
+                backdrop_effect,
                 alpha,
                 scale.x as f32,
                 None,
@@ -10283,7 +11665,7 @@ fn lower_layer_scene_elements(
                 ));
             }
             let source_damage_hit = crate::backend::shader_effect::source_damage_intersects_rect(
-                &backdrop_effect,
+                backdrop_effect,
                 smithay::utils::Rectangle::new(
                     smithay::utils::Point::from((effect_rect.x, effect_rect.y)),
                     (effect_rect.width, effect_rect.height).into(),
@@ -10312,47 +11694,47 @@ fn lower_layer_scene_elements(
                     .get(&stable_key)
                     .filter(|existing| existing.signature == signature)
                     .cloned()
-                {
-                    for rect in rects {
-                        let rect_key = format!(
-                            "{}:{}:{}:{}:{}",
-                            stable_key, rect.x, rect.y, rect.width, rect.height
-                        );
-                        let rect_local = smithay::utils::Rectangle::new(
-                            smithay::utils::Point::from((
-                                rect.x - output_geo.loc.x,
-                                rect.y - output_geo.loc.y,
-                            )),
-                            (rect.width, rect.height).into(),
-                        );
-                        elements.push(TtyRenderElements::Backdrop(
-                            crate::backend::shader_effect::backdrop_shader_element(
-                                renderer,
-                                existing
-                                    .sub_elements
-                                    .get(&rect_key)
-                                    .map(|entry| entry.id.clone())
-                                    .unwrap_or_else(smithay::backend::renderer::element::Id::new),
-                                existing
-                                    .sub_elements
-                                    .get(&rect_key)
-                                    .map(|entry| entry.commit_counter)
-                                    .unwrap_or_default(),
-                                existing.texture.clone(),
-                                rect_local,
-                                rect_local,
-                                captured_local_rect,
-                                &backdrop_effect,
-                                1.0,
-                                scale.x as f32,
-                                None,
-                                0.0,
-                                format!("layer-lower:{}:{}", output.name(), rect_key),
-                            )?,
-                        ));
-                    }
-                    continue;
+            {
+                for rect in rects {
+                    let rect_key = format!(
+                        "{}:{}:{}:{}:{}",
+                        stable_key, rect.x, rect.y, rect.width, rect.height
+                    );
+                    let rect_local = smithay::utils::Rectangle::new(
+                        smithay::utils::Point::from((
+                            rect.x - output_geo.loc.x,
+                            rect.y - output_geo.loc.y,
+                        )),
+                        (rect.width, rect.height).into(),
+                    );
+                    elements.push(TtyRenderElements::Backdrop(
+                        crate::backend::shader_effect::backdrop_shader_element(
+                            renderer,
+                            existing
+                                .sub_elements
+                                .get(&rect_key)
+                                .map(|entry| entry.id.clone())
+                                .unwrap_or_else(smithay::backend::renderer::element::Id::new),
+                            existing
+                                .sub_elements
+                                .get(&rect_key)
+                                .map(|entry| entry.commit_counter)
+                                .unwrap_or_default(),
+                            existing.texture.clone(),
+                            rect_local,
+                            rect_local,
+                            captured_local_rect,
+                            backdrop_effect,
+                            1.0,
+                            scale.x as f32,
+                            None,
+                            0.0,
+                            format!("layer-lower:{}:{}", output.name(), rect_key),
+                        )?,
+                    ));
                 }
+                continue;
+            }
             let backdrop_scene = backdrop_items_capture_scene(
                 renderer,
                 space,
@@ -10449,7 +11831,9 @@ fn lower_layer_scene_elements(
             } else {
                 None
             };
-            let layer_source_signature = layer_source_capture.as_ref().map(|(_, signature)| *signature);
+            let layer_source_signature = layer_source_capture
+                .as_ref()
+                .map(|(_, signature)| *signature);
             let layer_source_texture = layer_source_capture.map(|(texture, _)| texture);
             // Skip the effect this frame when the layer source could not be
             // captured (empty scene / zero-sized geometry); running the
@@ -10491,7 +11875,7 @@ fn lower_layer_scene_elements(
                     input_size,
                     sample_region,
                     output_size,
-                    &backdrop_effect,
+                    backdrop_effect,
                     crate::backend::shader_effect::EffectFrame::plain(None, scale.x),
                 )?
             } else {
@@ -10503,7 +11887,7 @@ fn lower_layer_scene_elements(
                     input_size,
                     sample_region,
                     output_size,
-                    &backdrop_effect,
+                    backdrop_effect,
                     crate::backend::shader_effect::EffectFrame::plain(None, scale.x),
                 )?
             };
@@ -10575,7 +11959,7 @@ fn lower_layer_scene_elements(
                         rect_local,
                         rect_local,
                         captured_local_rect,
-                        &backdrop_effect,
+                        backdrop_effect,
                         1.0,
                         scale.x as f32,
                         None,
@@ -10602,12 +11986,11 @@ fn log_motion_trace_frame(state: &ShojiWM, output: &Output, frame_tick: Option<(
     let mut windows = state
         .window_decorations
         .values()
-        .filter(|decoration| {
-            decoration.managed_window.visible && !decoration.managed_window.idle
-        })
+        .filter(|decoration| decoration.managed_window.visible && !decoration.managed_window.idle)
         .filter_map(|decoration| {
             let rect = decoration.managed_window.rect.as_ref()?;
-            let root_x = decoration.layout.root.rect.x as f64 + decoration.root_subpixel_offset.left;
+            let root_x =
+                decoration.layout.root.rect.x as f64 + decoration.root_subpixel_offset.left;
             Some(format!(
                 "{}:ts={:.3}:root={:.3}:phys={:.2}",
                 decoration.snapshot.id,
@@ -10718,8 +12101,8 @@ fn upper_layer_scene_elements(
             .and_then(|effects| effects.behind.as_ref())
             .filter(|effect| effect.effect.is_backdrop());
         let effect_config = configured_background_effect;
-        if let Some(custom_background) = custom_background
-            .filter(|slot| slot.effect.supports_layer_framebuffer_backdrop())
+        if let Some(custom_background) =
+            custom_background.filter(|slot| slot.effect.supports_layer_framebuffer_backdrop())
         {
             // Sampled from the frame being composited, so it shows everything
             // drawn below the layer (other effects included), unlike a
@@ -10821,7 +12204,9 @@ fn custom_background_framebuffer_effect_elements_for_layer(
     slot: &crate::ssd::WindowEffectSlot,
 ) -> Result<Vec<TtyRenderElements>, Box<dyn std::error::Error>> {
     let Some(rect) = layer_surface_logical_rect(output, layer_surface)
-        .and_then(|rect| window_render::layer_effect_region_bounds(layer_surface, rect, slot.region))
+        .and_then(|rect| {
+            window_render::layer_effect_region_bounds(layer_surface, rect, slot.region)
+        })
         .map(|rect| expand_logical_rect(rect, slot.outsets))
     else {
         return Ok(Vec::new());
@@ -11541,46 +12926,40 @@ fn window_scene_elements_for_capture(
                 }
             }
             elements.extend(transform_clipped_elements(clipped_elements, visual_state));
-            elements.extend(
-                transform_window_elements(
-                    raw_elements,
-                    visual_state,
-                    TtyRenderElements::Window,
-                    TtyRenderElements::TransformedWindow,
-                ),
-            );
+            elements.extend(transform_window_elements(
+                raw_elements,
+                visual_state,
+                TtyRenderElements::Window,
+                TtyRenderElements::TransformedWindow,
+            ));
         } else {
-            elements.extend(
-                transform_window_elements(
-                    window_render::surface_elements(
-                        window,
-                        renderer,
-                        physical_location,
-                        scale,
-                        visual_state.opacity,
-                    ),
-                    visual_state,
-                    TtyRenderElements::Window,
-                    TtyRenderElements::TransformedWindow,
+            elements.extend(transform_window_elements(
+                window_render::surface_elements(
+                    window,
+                    renderer,
+                    physical_location,
+                    scale,
+                    visual_state.opacity,
                 ),
-            );
+                visual_state,
+                TtyRenderElements::Window,
+                TtyRenderElements::TransformedWindow,
+            ));
         }
     }
 
-    elements.extend(
-        transform_window_elements(
-            window_render::popup_elements(
-                window,
-                renderer,
-                physical_location,
-                scale,
-                visual_state.opacity,
-            ),
-            visual_state,
-            TtyRenderElements::Window,
-            TtyRenderElements::TransformedWindow,
+    elements.extend(transform_window_elements(
+        window_render::popup_elements(
+            window,
+            renderer,
+            physical_location,
+            scale,
+            visual_state.opacity,
         ),
-    );
+        visual_state,
+        TtyRenderElements::Window,
+        TtyRenderElements::TransformedWindow,
+    ));
 
     Ok(elements)
 }
@@ -11690,13 +13069,15 @@ pub(crate) fn capture_live_snapshot_for_close(
     let backend_node = state
         .tty_render_node
         .filter(|node| state.tty_backends.contains_key(node))
-        .or_else(|| state.tty_backends.iter().find_map(|(node, backend)| {
-            backend
-                .surfaces
-                .values()
-                .any(|surface| surface.output.name() == output_name)
-                .then_some(*node)
-        }))
+        .or_else(|| {
+            state.tty_backends.iter().find_map(|(node, backend)| {
+                backend
+                    .surfaces
+                    .values()
+                    .any(|surface| surface.output.name() == output_name)
+                    .then_some(*node)
+            })
+        })
         .or_else(|| state.tty_backends.keys().next().copied());
     let Some(backend_node) = backend_node else {
         return Ok(false);
@@ -11890,6 +13271,35 @@ fn closing_snapshot_elements(
                 .as_ref()
                 .and_then(|effects| effects.behind_root_surface.as_ref())
                 .and_then(|effect| {
+                    if effect.effect.supports_framebuffer_backdrop() {
+                        let mut states = snapshot
+                            .backdrop_effect_states
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        return window_backdrop_effect_elements(
+                            renderer,
+                            states
+                                .entry(format!("behind-root-surface@{}", output.name()))
+                                .or_default(),
+                            output_geo,
+                            scale,
+                            transformed_root_rect(
+                                snapshot.decoration.layout.root.rect,
+                                snapshot.transform,
+                            ),
+                            effect,
+                            window_effect_frame_shape(Some(&snapshot.decoration), effect),
+                            visual.opacity,
+                        )
+                        .inspect_err(|error| {
+                            warn!(
+                                window_id = %snapshot.window_id,
+                                ?error,
+                                "failed to build closing backdrop window behind effect"
+                            );
+                        })
+                        .ok();
+                    }
                     let (rect, source_elements): (_, &[TtyRenderElements]) =
                         match &effect.effect.input {
                             EffectInput::WindowSource(WindowSourceInclude::Full) => (
@@ -11944,6 +13354,35 @@ fn closing_snapshot_elements(
                 .as_ref()
                 .and_then(|effects| effects.behind.as_ref())
                 .and_then(|effect| {
+                    if effect.effect.supports_framebuffer_backdrop() {
+                        let mut states = snapshot
+                            .backdrop_effect_states
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        return window_backdrop_effect_elements(
+                            renderer,
+                            states
+                                .entry(format!("behind@{}", output.name()))
+                                .or_default(),
+                            output_geo,
+                            scale,
+                            transformed_root_rect(
+                                snapshot.decoration.layout.root.rect,
+                                snapshot.transform,
+                            ),
+                            effect,
+                            window_effect_frame_shape(Some(&snapshot.decoration), effect),
+                            visual.opacity,
+                        )
+                        .inspect_err(|error| {
+                            warn!(
+                                window_id = %snapshot.window_id,
+                                ?error,
+                                "failed to build closing backdrop window behind effect"
+                            );
+                        })
+                        .ok();
+                    }
                     let (rect, source_elements): (_, &[TtyRenderElements]) =
                         match &effect.effect.input {
                             EffectInput::WindowSource(WindowSourceInclude::Full) => (
@@ -12031,20 +13470,20 @@ fn closing_decoration_elements(
         output_geo,
         scale,
         visual.opacity,
-    )
-        && let Ok(transformed) = transform_text_elements(icon_elements, root_origin, visual) {
-            elements.extend(transformed);
-        }
+    ) && let Ok(transformed) = transform_text_elements(icon_elements, root_origin, visual)
+    {
+        elements.extend(transformed);
+    }
     if let Ok(text_elements) = crate::backend::text::text_elements_for_decoration(
         renderer,
         decoration,
         output_geo,
         scale,
         visual.opacity,
-    )
-        && let Ok(transformed) = transform_text_elements(text_elements, root_origin, visual) {
-            elements.extend(transformed);
-        }
+    ) && let Ok(transformed) = transform_text_elements(text_elements, root_origin, visual)
+    {
+        elements.extend(transformed);
+    }
     let mut decoration = decoration.clone();
     if let Ok(background_elements) = decoration::background_elements_for_window(
         renderer,
@@ -12052,12 +13491,11 @@ fn closing_decoration_elements(
         output_geo,
         scale,
         visual.opacity,
-    )
-        && let Ok(transformed) =
-            transform_decoration_elements(background_elements, root_origin, visual)
-        {
-            elements.extend(transformed);
-        }
+    ) && let Ok(transformed) =
+        transform_decoration_elements(background_elements, root_origin, visual)
+    {
+        elements.extend(transformed);
+    }
     elements
 }
 
@@ -12388,18 +13826,10 @@ fn connector_connected(
     // re-resolves with the real values once the display config lands.
     let hdr_luminance_override = output_hdr_luminance_override(state, &output_name);
     let color_state = {
-        let backend = state.tty_backends
-            .get(&node)
-            .unwrap();
+        let backend = state.tty_backends.get(&node).unwrap();
         let device = backend.drm_output_manager.device();
-        let edid_hdr = crate::color::drm_metadata::read_edid_hdr(
-            device,
-            &connector
-        );
-        let hdmi_link = crate::color::drm_metadata::read_edid_hdmi_link(
-            device,
-            &connector,
-        );
+        let edid_hdr = crate::color::drm_metadata::read_edid_hdr(device, &connector);
+        let hdmi_link = crate::color::drm_metadata::read_edid_hdmi_link(device, &connector);
         let color_mode = if hdr_render_supports_fp16(state, node) {
             crate::color::resolve_output_mode(
                 &output_name,
@@ -12420,11 +13850,7 @@ fn connector_connected(
         };
         // Whatever the previous DRM master left in the colour pipeline would
         // otherwise apply under every frame (see reset_inherited_color_state).
-        crate::color::drm_metadata::reset_inherited_color_state(
-            device,
-            crtc,
-            &connector,
-        );
+        crate::color::drm_metadata::reset_inherited_color_state(device, crtc, &connector);
         let hdr_metadata_blob = match color_mode {
             crate::color::OutputColorMode::Hdr10 { .. } => {
                 match crate::color::drm_metadata::apply_hdr_connector_state(
@@ -12446,19 +13872,11 @@ fn connector_connected(
             crate::color::OutputColorMode::Sdr => {
                 // Clear leftovers from a previous session so the sink drops
                 // out of HDR mode.
-                crate::color::drm_metadata::reset_hdr_connector_state(
-                    device,
-                    &connector
-                );
+                crate::color::drm_metadata::reset_hdr_connector_state(device, &connector);
                 None
             }
         };
-        crate::color::OutputColorState::new(
-            color_mode,
-            edid_hdr,
-            hdmi_link,
-            hdr_metadata_blob
-        )
+        crate::color::OutputColorState::new(color_mode, edid_hdr, hdmi_link, hdr_metadata_blob)
     };
     info!(
         output = %output_name,
@@ -12466,12 +13884,7 @@ fn connector_connected(
         edid_hdr = ?color_state.edid_hdr,
         "resolved output color mode"
     );
-    state
-        .output_color
-        .insert(
-            output_name.clone(),
-            color_state
-        );
+    state.output_color.insert(output_name.clone(), color_state);
 
     let available_modes = connector
         .modes()
@@ -12489,14 +13902,32 @@ fn connector_connected(
         })
         .collect::<Vec<_>>();
 
+    // Configs tell monitors apart by these, so take them from the EDID and
+    // keep "Unknown" only for what it does not carry.
+    let identity = {
+        let backend = state.tty_backends.get(&node).unwrap();
+        crate::color::drm_metadata::read_edid_identity(
+            backend.drm_output_manager.device(),
+            &connector,
+        )
+    };
+    let (make, model, serial_number) = match identity {
+        Some(identity) => (
+            identity.make,
+            identity.model,
+            identity.serial.unwrap_or_else(|| "Unknown".into()),
+        ),
+        None => ("Unknown".into(), "Unknown".into(), "Unknown".into()),
+    };
+
     let output = Output::new(
         output_name,
         PhysicalProperties {
             size: (0, 0).into(),
             subpixel: connector.subpixel().into(),
-            make: "Unknown".into(),
-            model: "Unknown".into(),
-            serial_number: "Unknown".into(),
+            make,
+            model,
+            serial_number,
         },
     );
     let wl_mode = WlMode::from(mode);
@@ -12575,10 +14006,7 @@ fn connector_connected(
                         node,
                     ),
                 };
-                match feedback {
-                    Err(err) => Err(Box::<dyn std::error::Error>::from(err)),
-                    Ok(feedback) => Ok((drm_output, feedback)),
-                }
+                feedback.map(|feedback| (drm_output, feedback))
             }
         }
     };
@@ -12595,6 +14023,17 @@ fn connector_connected(
         scanout: state.intern_dmabuf_feedback(dmabuf_feedback.scanout),
     };
 
+    let cross_gpu = cross_gpu_render.and_then(|(render_node, gbm, _)| {
+        info!(
+            ?node,
+            ?render_node,
+            output = %output.name(),
+            "output is on another gpu than clients render with; rendering it there and copying"
+        );
+        let render_backend = state.tty_backends.get(&render_node)?;
+        Some(CrossGpuTarget::new(&gbm, &render_backend.renderer, &output))
+    });
+
     let backend = state.tty_backends.get_mut(&node).unwrap();
 
     let supports_async_flip = drm_output.supports_async_page_flip();
@@ -12605,65 +14044,15 @@ fn connector_connected(
         supports_async_flip,
         "tty surface async page-flip (tearing) capability"
     );
-    let surface = SurfaceData {
-        output: output.clone(),
-        drm_output,
-        available_modes: connector.modes().to_vec(),
-        blink_damage_tracker: OutputDamageTracker::from_output(&output),
-        frame_pending: false,
-        latency_in_flight: None,
-        queued_at: None,
-        queued_cpu_duration: Duration::ZERO,
-        skipped_while_pending_count: 0,
-        last_decoration_refresh_at: None,
-        held_client_buffers: Vec::new(),
-        frame_callback_timer_armed: false,
-        frame_callback_timer_generation: 0,
-        commit_timing_timer_armed: false,
-        commit_timing_timer_generation: 0,
-        frame_callback_sequence: 0,
-        redraw_state: TtyRedrawState::Idle,
-        frame_duration,
-        next_frame_target: None,
-        vblank_observations: std::collections::VecDeque::with_capacity(VBLANK_GRID_HISTORY),
-        last_grid_frame_target: None,
-        estimated_render_duration: Duration::from_millis(4),
-        last_presented_at: None,
-        last_frame_callback_at: None,
-        supports_async_flip,
-        tearing_active: false,
-        cursor_on_plane: false,
-        last_cursor_hotspot: Point::default(),
-        cursor_move_pending: false,
-        cursor_commit_timer_armed: false,
-        cursor_commit_timer_generation: 0,
-        vblank_timestamp_lead: Duration::ZERO,
-        cursor_commit_margin: CURSOR_MARGIN_INITIAL,
-        cursor_commit_predicted_vblank: None,
-        cursor_margin_period_basis: frame_duration,
-        cursor_margin_window_commits: 0,
-        cursor_margin_window_misses: 0,
-        deferred_submit: None,
-        deferred_submit_generation: 0,
-        ahead_submit: None,
-        ahead_held_client_buffers: Vec::new(),
-        ahead_attempted: false,
-        in_flight_frame_target: None,
-        fullscreen_fast_path_active: false,
-        powered_off: false,
-        power_cleared: false,
-        power_generation: 0,
+    let surface = SurfaceData::new(
+        output.clone(),
+        SurfaceTarget::Drm(drm_output),
+        connector.modes().to_vec(),
         dmabuf_feedback,
-        cross_gpu: cross_gpu_render.map(|(render_node, gbm, _)| {
-            info!(
-                ?node,
-                ?render_node,
-                output = %output.name(),
-                "output is on another gpu than clients render with; rendering it there and copying"
-            );
-            CrossGpuTarget::new(&gbm, &output)
-        }),
-    };
+        frame_duration,
+        supports_async_flip,
+        cross_gpu,
+    );
     backend.surfaces.insert(crtc, surface);
     debug!(?node, ?crtc, "stored tty surface");
     if let Some(surface) = backend.surfaces.get_mut(&crtc) {
@@ -12676,6 +14065,33 @@ fn connector_connected(
     state.notify_runtime_outputs_changed();
     state.schedule_redraw();
     Ok(())
+}
+
+/// Drop what the compositor keeps for an output that went away. Its display
+/// configuration stays, see below.
+pub(crate) fn forget_output(state: &mut ShojiWM, output: &Output) {
+    let output_name = output.name();
+    state.output_color.remove(&output_name);
+    state.forget_output_gamma(output);
+    state.space.unmap_output(output);
+    state.remove_output_global(output);
+    state.screencopy_state.remove_output(output);
+    state.output_capture_mirrors.remove(&output_name);
+    // Output configuration belongs to the connector name, not to this short-lived Output
+    // instance. Keep it across hot-unplug so a reconnected connector receives its mode, scale,
+    // and position immediately. The TS runtime suppresses unchanged configuration payloads, so
+    // deleting the Rust-side entry here would otherwise leave the new Output at scale 1.
+    state.hdr_pipelines.remove(&output_name);
+    state.hdr_cursor_caches.remove(&output_name);
+    state.cursor_transform_caches.remove(&output_name);
+    state.runtime_animation_outputs.remove(&output_name);
+    state.damage_blink_visible.remove(&output_name);
+    state.damage_blink_pending.remove(&output_name);
+    state.damage_blink_capture_suppression.remove(&output_name);
+    state.pending_decoration_damage.clear();
+    announce_output_icc_profiles(state);
+    state.apply_runtime_display_configuration();
+    state.notify_runtime_outputs_changed();
 }
 
 fn connector_disconnected(
@@ -12695,42 +14111,18 @@ fn connector_disconnected(
     let Some(surface) = backend.surfaces.remove(&crtc) else {
         return;
     };
-    if let Some(
-        color_state
-    ) = state.output_color.remove(
-        &output_name
-    )
-        && let Some(
-            blob
-        ) = color_state.hdr_metadata_blob {
-            // The kernel only frees property blobs when the DRM fd closes,
-            // and this device stays open across hotplugs — destroy explicitly
-            // so replug cycles don't leak blobs.
-            crate::color::drm_metadata::destroy_metadata_blob(
-                backend.drm_output_manager
-                    .device(),
-                blob,
-            );
-        }
-    let output = surface.output;
-    state.space.unmap_output(&output);
-    state.remove_output_global(&output);
-    state.screencopy_state.remove_output(&output);
-    state.output_capture_mirrors.remove(&output_name);
-    // Output configuration belongs to the connector name, not to this short-lived Output
-    // instance. Keep it across hot-unplug so a reconnected connector receives its mode, scale,
-    // and position immediately. The TS runtime suppresses unchanged configuration payloads, so
-    // deleting the Rust-side entry here would otherwise leave the new Output at scale 1.
-    state.hdr_pipelines.remove(&output_name);
-    state.hdr_cursor_caches.remove(&output_name);
-    state.runtime_animation_outputs.remove(&output_name);
-    state.damage_blink_visible.remove(&output_name);
-    state.damage_blink_pending.remove(&output_name);
-    state.damage_blink_capture_suppression.remove(&output_name);
-    state.pending_decoration_damage.clear();
-    announce_output_icc_profiles(state);
-    state.apply_runtime_display_configuration();
-    state.notify_runtime_outputs_changed();
+    if let Some(color_state) = state.output_color.remove(&output_name)
+        && let Some(blob) = color_state.hdr_metadata_blob
+    {
+        // The kernel only frees property blobs when the DRM fd closes,
+        // and this device stays open across hotplugs — destroy explicitly
+        // so replug cycles don't leak blobs.
+        crate::color::drm_metadata::destroy_metadata_blob(
+            backend.drm_output_manager.device(),
+            blob,
+        );
+    }
+    forget_output(state, &surface.output);
     info!(
         ?node,
         ?crtc,
@@ -12841,22 +14233,10 @@ fn reset_surface_after_commit_failure(
     let now = Instant::now();
     let entry = backend
         .surface_reset_attempts
-        .entry(
-            crtc,
-        )
-        .or_insert(
-            (
-                now, 
-                0,
-            ),
-        );
-    if now.duration_since(
-        entry.0,
-    ) > RESET_WINDOW {
-        *entry = (
-            now,
-            0,
-        );
+        .entry(crtc)
+        .or_insert((now, 0));
+    if now.duration_since(entry.0) > RESET_WINDOW {
+        *entry = (now, 0);
     }
     entry.1 += 1;
     if entry.1 > MAX_RESETS_PER_WINDOW {
@@ -12872,9 +14252,7 @@ fn reset_surface_after_commit_failure(
         .crtcs()
         .find(|(_, scanned_crtc)| *scanned_crtc == crtc)
         .map(|(info, _)| info.clone());
-    let Some(
-        connector,
-    ) = connector else {
+    let Some(connector) = connector else {
         // The scanner no longer maps a connector to this CRTC — the surface
         // is left over from a change that never fully applied. A rescan emits
         // the missing disconnect/connect events through the hotplug path.
@@ -12883,10 +14261,7 @@ fn reset_surface_after_commit_failure(
             ?crtc,
             "no connector mapped to failing crtc; rescanning device"
         );
-        return device_changed(
-            state,
-            node,
-        );
+        return device_changed(state, node);
     };
 
     info!(
@@ -12899,21 +14274,8 @@ fn reset_surface_after_commit_failure(
         ),
         "resetting tty surface after failed atomic commit test"
     );
-    connector_disconnected(
-        state,
-        node,
-        crtc,
-        connector
-            .clone(),
-    );
-    if let Err(
-        err,
-    ) = connector_connected(
-        state,
-        node,
-        crtc,
-        connector,
-    ) {
+    connector_disconnected(state, node, crtc, connector.clone());
+    if let Err(err) = connector_connected(state, node, crtc, connector) {
         // Leave this output disconnected rather than killing the session:
         // other outputs keep working, and a later hotplug event retries.
         warn!(
@@ -13085,49 +14447,32 @@ fn hdr_render_supports_fp16(state: &crate::state::ShojiWM, node: DrmNode) -> boo
 /// so this is where a config-side HDR request actually takes effect. It is
 /// a live switch: the connector properties persist across smithay's
 /// commits (legacy SET_PROPERTY), and the render path re-reads
-/// `output_color` every frame to engage or drop the PQ encode pass.
-pub fn refresh_tty_output_color_modes(
-    state: &mut crate::state::ShojiWM
-) {
+/// `output_color` every frame to engage or drop the PQ encode pass. Returns
+/// whether any output's color mode changed.
+pub fn refresh_tty_output_color_modes(state: &mut crate::state::ShojiWM) -> bool {
     let mut changed_outputs = Vec::new();
     let icc_changed = refresh_output_icc_profiles(state);
     for (&node, backend) in state.tty_backends.iter() {
         let connectors = backend
             .drm_scanner
             .crtcs()
-            .map(
-                |(info, crtc)| (
-                    info
-                        .clone(),
-                    crtc,
-                )
-            ).collect::<Vec<_>>();
+            .map(|(info, crtc)| (info.clone(), crtc))
+            .collect::<Vec<_>>();
         for (connector, crtc) in connectors {
-            if !backend.surfaces.contains_key(
-                &crtc
-            ) {
+            if !backend.surfaces.contains_key(&crtc) {
                 continue;
             }
             let output_name = format!(
                 "{}-{}",
-                connector
-                    .interface()
-                    .as_str(),
-                connector
-                    .interface_id(),
+                connector.interface().as_str(),
+                connector.interface_id(),
             );
-            let Some(current) = state.output_color
-                .get(
-                    &output_name
-                )
-                .copied() else {
+            let Some(current) = state.output_color.get(&output_name).copied() else {
                 continue;
             };
             let hdr_requested = state
                 .runtime_output_configs
-                .get(
-                    &output_name
-                )
+                .get(&output_name)
                 .and_then(|config| config.hdr.as_ref())
                 .is_some_and(|hdr| hdr.enabled())
                 || crate::color::hdr_output_requested_via_env(&output_name);
@@ -13136,8 +14481,7 @@ pub fn refresh_tty_output_color_modes(
                 crate::color::resolve_output_mode(
                     &output_name,
                     hdr_requested,
-                    current.edid_hdr
-                        .as_ref(),
+                    current.edid_hdr.as_ref(),
                     hdr_luminance_override,
                 )
             } else {
@@ -13163,31 +14507,18 @@ pub fn refresh_tty_output_color_modes(
             }
 
             let device = backend.drm_output_manager.device();
-            crate::color::drm_metadata::reset_inherited_color_state(
-                device,
-                crtc,
-                &connector,
-            );
+            crate::color::drm_metadata::reset_inherited_color_state(device, crtc, &connector);
             if let Some(blob) = current.hdr_metadata_blob {
-                crate::color::drm_metadata::destroy_metadata_blob(
-                    device,
-                    blob,
-                );
+                crate::color::drm_metadata::destroy_metadata_blob(device, blob);
             }
-            let (
-                mode,
-                hdr_metadata_blob
-            ) = match desired_mode {
+            let (mode, hdr_metadata_blob) = match desired_mode {
                 crate::color::OutputColorMode::Hdr10 { .. } => {
                     match crate::color::drm_metadata::apply_hdr_connector_state(
                         device,
                         &connector,
                         &desired_mode,
                     ) {
-                        Ok(blob) => (
-                            desired_mode,
-                            blob,
-                        ),
+                        Ok(blob) => (desired_mode, blob),
                         Err(error) => {
                             warn!(
                                 output = %output_name,
@@ -13195,25 +14526,15 @@ pub fn refresh_tty_output_color_modes(
                                 "failed to apply HDR connector state; staying SDR"
                             );
                             crate::color::drm_metadata::reset_hdr_connector_state(
-                                device,
-                                &connector,
+                                device, &connector,
                             );
-                            (
-                                crate::color::OutputColorMode::Sdr,
-                                None,
-                            )
+                            (crate::color::OutputColorMode::Sdr, None)
                         }
                     }
                 }
                 crate::color::OutputColorMode::Sdr => {
-                    crate::color::drm_metadata::reset_hdr_connector_state(
-                        device,
-                        &connector,
-                    );
-                    (
-                        crate::color::OutputColorMode::Sdr,
-                        None,
-                    )
+                    crate::color::drm_metadata::reset_hdr_connector_state(device, &connector);
+                    (crate::color::OutputColorMode::Sdr, None)
                 }
             };
             if mode == current.mode {
@@ -13225,23 +14546,29 @@ pub fn refresh_tty_output_color_modes(
                 "output color mode changed by runtime display config"
             );
             changed_outputs.push(output_name.clone());
-            state.output_color
-                .insert(
-                    output_name,
-                    crate::color::OutputColorState::new(
-                        mode,
-                        current.edid_hdr,
-                        current.hdmi_link,
-                        hdr_metadata_blob
-                    ),
-                );
+            state.output_color.insert(
+                output_name,
+                crate::color::OutputColorState::new(
+                    mode,
+                    current.edid_hdr,
+                    current.hdmi_link,
+                    hdr_metadata_blob,
+                ),
+            );
         }
+    }
+    if !changed_outputs.is_empty() {
+        // The colour mode change cleared the CRTC's gamma LUT with the rest
+        // of its colour state.
+        state.reapply_gamma();
     }
     announce_output_icc_profiles(state);
     if !changed_outputs.is_empty() || icc_changed {
         for output in state.space.outputs() {
             if changed_outputs.contains(&output.name()) {
-                state.color_management_state.output_description_changed(output);
+                state
+                    .color_management_state
+                    .output_description_changed(output);
             }
         }
         // Force a full repaint on every output so the first frame after the
@@ -13249,19 +14576,19 @@ pub fn refresh_tty_output_color_modes(
         // `output_color` per frame.
         for output in state.space.outputs() {
             if let Some(geometry) = state.space.output_geometry(output) {
-                state.pending_decoration_damage
-                    .push(
-                        crate::ssd::LogicalRect::new(
-                            geometry.loc.x,
-                            geometry.loc.y,
-                            geometry.size.w,
-                            geometry.size.h,
-                        )
-                    );
+                state
+                    .pending_decoration_damage
+                    .push(crate::ssd::LogicalRect::new(
+                        geometry.loc.x,
+                        geometry.loc.y,
+                        geometry.size.w,
+                        geometry.size.h,
+                    ));
             }
         }
         state.schedule_redraw();
     }
+    !changed_outputs.is_empty()
 }
 
 /// Load the monitor ICC profiles the display config names (`icc`) into
@@ -13283,9 +14610,12 @@ fn refresh_output_icc_profiles(state: &mut crate::state::ShojiWM) -> bool {
         }
     }
     let changed = desired.len() != state.output_icc.len()
-        || desired
-            .iter()
-            .any(|(name, lut)| state.output_icc.get(name).is_none_or(|current| current.id != lut.id));
+        || desired.iter().any(|(name, lut)| {
+            state
+                .output_icc
+                .get(name)
+                .is_none_or(|current| current.id != lut.id)
+        });
     if changed {
         state.output_icc = desired;
     }
@@ -13370,13 +14700,14 @@ pub fn apply_tty_output_mode(
             }) else {
                 return Ok(false);
             };
-            surface
-                .drm_output
-                .use_mode::<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>(
-                    drm_mode,
-                    &mut backend.renderer,
-                    &DrmOutputRenderElements::default(),
-                )?;
+            let SurfaceTarget::Drm(drm_output) = &mut surface.target else {
+                return Ok(false);
+            };
+            drm_output.use_mode::<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>(
+                drm_mode,
+                &mut backend.renderer,
+                &DrmOutputRenderElements::default(),
+            )?;
             surface.frame_duration = Duration::from_secs_f64(1_000f64 / mode.refresh as f64);
             if surface.powered_off {
                 // The new mode applies at power-on. `use_mode` itself may commit (smithay's
@@ -13400,7 +14731,9 @@ pub fn apply_tty_output_mode(
                 // A committed frame is still waiting for its flip. Rendering now would put a
                 // second frame in flight, which `frame_pending` and `held_client_buffers` both
                 // assume never happens; `frame_finish` redraws once it has flipped.
-                surface.redraw_state = TtyRedrawState::WaitingForVBlank { redraw_needed: true };
+                surface.redraw_state = TtyRedrawState::WaitingForVBlank {
+                    redraw_needed: true,
+                };
             } else {
                 surface.redraw_state = TtyRedrawState::Queued;
             }
@@ -13820,8 +15153,7 @@ struct TtyScene<'a> {
         &'a mut HashMap<String, crate::backend::snapshot::LiveWindowSnapshot>,
     complete_window_snapshot_trackers:
         &'a mut HashMap<String, smithay::backend::renderer::damage::OutputDamageTracker>,
-    closing_window_snapshots:
-        &'a HashMap<String, crate::backend::snapshot::ClosingWindowSnapshot>,
+    closing_window_snapshots: &'a HashMap<String, crate::backend::snapshot::ClosingWindowSnapshot>,
     closing_snapshots: &'a [crate::backend::snapshot::ClosingWindowSnapshot],
     snapshot_dirty_window_ids: &'a mut std::collections::HashSet<String>,
     transform_snapshot_window_ids: &'a mut std::collections::HashSet<String>,
@@ -13830,7 +15162,12 @@ struct TtyScene<'a> {
     windows_top_to_bottom: &'a [smithay::desktop::Window],
     /// Every window, top to bottom, for plans that pick windows by id.
     all_windows_top_to_bottom: &'a [(smithay::desktop::Window, Option<crate::ssd::LogicalRect>)],
+    /// The window of the fullscreen fast path (drawn as a bare surface tree).
     fullscreen_window: Option<&'a smithay::desktop::Window>,
+    /// The fullscreen window that hides Top, the lower layers and the windows
+    /// below it; the fast path's one, or one on an encoded output drawn
+    /// through the normal path.
+    fullscreen_stack_window: Option<&'a smithay::desktop::Window>,
     extra_damage: &'a mut Vec<crate::ssd::LogicalRect>,
     newly_ready_initial_focus_window_ids: &'a mut Vec<String>,
     /// Windows a plan picked by id this frame; they get frame callbacks.
@@ -13852,7 +15189,7 @@ impl TtyScene<'_> {
     ) -> Vec<smithay::desktop::Window> {
         use crate::backend::composition::WindowSelection;
         match selection {
-            WindowSelection::Output => match self.fullscreen_window {
+            WindowSelection::Output => match self.fullscreen_stack_window {
                 Some(window) => vec![window.clone()],
                 None => self.windows_top_to_bottom.to_vec(),
             },
@@ -13980,8 +15317,11 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
         match selection {
             WindowSelection::None => {}
             WindowSelection::Output => {
-                let windows = self.windows_top_to_bottom;
-                if self.fullscreen_window.is_none() {
+                let windows = match self.fullscreen_stack_window {
+                    Some(window) => std::slice::from_ref(window),
+                    None => self.windows_top_to_bottom,
+                };
+                if self.fullscreen_stack_window.is_none() {
                     timescope::scope!("tty ssd popups");
                     let started_at = Instant::now();
                     elements.extend(ssd_popup_scene_elements(
@@ -14048,7 +15388,7 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
     }
 
     fn fullscreen_active(&self) -> bool {
-        self.fullscreen_window.is_some()
+        self.fullscreen_stack_window.is_some()
     }
 
     fn offscreen_damage(
@@ -14069,8 +15409,12 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
             popup_effect_cache: self.state.popup_effect_cache,
             popup_framebuffer_effect_states: self.state.popup_framebuffer_effect_states,
         };
-        self.scope_caches
-            .enter(scope, self.output.name().as_str(), self.window_decorations, &mut layers);
+        self.scope_caches.enter(
+            scope,
+            self.output.name().as_str(),
+            self.window_decorations,
+            &mut layers,
+        );
     }
 
     fn leave_scope(&mut self, scope: &str) {
@@ -14081,8 +15425,12 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
             popup_effect_cache: self.state.popup_effect_cache,
             popup_framebuffer_effect_states: self.state.popup_framebuffer_effect_states,
         };
-        self.scope_caches
-            .leave(scope, self.output.name().as_str(), self.window_decorations, &mut layers);
+        self.scope_caches.leave(
+            scope,
+            self.output.name().as_str(),
+            self.window_decorations,
+            &mut layers,
+        );
     }
 
     fn texture(&self, element: TextureRenderElement<GlesTexture>) -> TtyRenderElements {
@@ -14138,8 +15486,10 @@ fn tty_window_stack_elements(
     let renderer: &mut GlesRenderer = renderer;
     let output: &Output = output;
     let space: &smithay::desktop::Space<smithay::desktop::Window> = space;
-    let window_decorations: &mut HashMap<smithay::desktop::Window, crate::ssd::WindowDecorationState> =
-        window_decorations;
+    let window_decorations: &mut HashMap<
+        smithay::desktop::Window,
+        crate::ssd::WindowDecorationState,
+    > = window_decorations;
     let windows_ready_for_decoration: &mut std::collections::HashSet<String> =
         windows_ready_for_decoration;
     let live_window_snapshots: &mut HashMap<String, crate::backend::snapshot::LiveWindowSnapshot> =
@@ -14156,8 +15506,10 @@ fn tty_window_stack_elements(
         String,
         smithay::backend::renderer::damage::OutputDamageTracker,
     > = complete_window_snapshot_trackers;
-    let closing_window_snapshots: &HashMap<String, crate::backend::snapshot::ClosingWindowSnapshot> =
-        closing_window_snapshots;
+    let closing_window_snapshots: &HashMap<
+        String,
+        crate::backend::snapshot::ClosingWindowSnapshot,
+    > = closing_window_snapshots;
     let snapshot_dirty_window_ids: &mut std::collections::HashSet<String> =
         snapshot_dirty_window_ids;
     let transform_snapshot_window_ids: &mut std::collections::HashSet<String> =
@@ -14206,10 +15558,8 @@ fn tty_window_stack_elements(
                     scale,
                     1.0,
                 );
-                scene_elements
-                    .extend(popup_elements.into_iter().map(TtyRenderElements::Window));
-                scene_elements
-                    .extend(surface_elements.into_iter().map(TtyRenderElements::Window));
+                scene_elements.extend(popup_elements.into_iter().map(TtyRenderElements::Window));
+                scene_elements.extend(surface_elements.into_iter().map(TtyRenderElements::Window));
                 continue;
             }
             let window_started_at = Instant::now();
@@ -14294,8 +15644,7 @@ fn tty_window_stack_elements(
             // id (another workspace, a minimized window) shows it as it would look
             // shown, untransformed at its rect.
             let visual_state = match window_decorations.get(window).filter(|decoration| {
-                force_visible
-                    && decoration.managed_window_hidden_on_output(output.name().as_str())
+                force_visible && decoration.managed_window_hidden_on_output(output.name().as_str())
             }) {
                 Some(decoration) => window_visual_state(
                     decoration.layout.root.rect,
@@ -14309,32 +15658,31 @@ fn tty_window_stack_elements(
                 scale.x * visual_state.scale.x.max(0.0),
                 scale.y * visual_state.scale.y.max(0.0),
             ));
-            let client_physical_geometry =
-                window_decorations.get(window).and_then(|decoration| {
-                    decoration.content_clip.map(|clip| {
-                        let root_origin = root_physical_origin_precise(
+            let client_physical_geometry = window_decorations.get(window).and_then(|decoration| {
+                decoration.content_clip.map(|clip| {
+                    let root_origin = root_physical_origin_precise(
+                        decoration.layout.root.rect,
+                        decoration.root_subpixel_offset,
+                        output_geo,
+                        scale,
+                    );
+                    let local_geometry =
+                        crate::backend::visual::relative_physical_rect_from_root_precise(
+                            clip.rect_precise,
                             decoration.layout.root.rect,
                             decoration.root_subpixel_offset,
                             output_geo,
                             scale,
                         );
-                        let local_geometry =
-                            crate::backend::visual::relative_physical_rect_from_root_precise(
-                                clip.rect_precise,
-                                decoration.layout.root.rect,
-                                decoration.root_subpixel_offset,
-                                output_geo,
-                                scale,
-                            );
-                        smithay::utils::Rectangle::new(
-                            smithay::utils::Point::from((
-                                root_origin.x + local_geometry.loc.x,
-                                root_origin.y + local_geometry.loc.y,
-                            )),
-                            local_geometry.size,
-                        )
-                    })
-                });
+                    smithay::utils::Rectangle::new(
+                        smithay::utils::Point::from((
+                            root_origin.x + local_geometry.loc.x,
+                            root_origin.y + local_geometry.loc.y,
+                        )),
+                        local_geometry.size,
+                    )
+                })
+            });
             let physical_location = client_physical_geometry
                 .map(|geometry| geometry.loc)
                 .unwrap_or(preliminary_physical_location);
@@ -14519,14 +15867,14 @@ fn tty_window_stack_elements(
                     &mut *renderer,
                     space,
                     window_decorations,
-                    &state.window_commit_times,
-                    &state.window_source_damage,
-                    &state.lower_layer_source_damage,
-                    &state.upper_layer_source_damage,
-                    &output,
+                    state.window_commit_times,
+                    state.window_source_damage,
+                    state.lower_layer_source_damage,
+                    state.upper_layer_source_damage,
+                    output,
                     output_geo,
                     scale,
-                    &windows_top_to_bottom,
+                    windows_top_to_bottom,
                     below,
                     force_visible,
                     _window_index,
@@ -14543,38 +15891,37 @@ fn tty_window_stack_elements(
                 if let Some(effect_config) = state.configured_background_effect.as_ref()
                     && (use_full_window_snapshot
                         || !effect_config.effect.supports_framebuffer_backdrop())
-                    {
-                        backdrop_items.extend(
-                            configured_background_effect_elements_for_window(
-                                &mut *renderer,
-                                space,
-                                window_decorations,
-                                &state.window_commit_times,
-                                &state.window_source_damage,
-                                &state.lower_layer_source_damage,
-                                &state.upper_layer_source_damage,
-                                &output,
-                                output_geo,
-                                scale,
-                                &windows_top_to_bottom,
-                                below,
-                                force_visible,
-                                _window_index,
-                                window,
-                                if use_full_window_snapshot {
-                                    1.0
-                                } else {
-                                    visual_state.opacity
-                                },
-                                effect_config,
-                                false,
-                            )
-                            .into_iter()
-                            .map(|(order, element)| (order, element, true)),
-                        );
-                    }
-                window_timing.backdrop_ms =
-                    backdrop_started_at.elapsed().as_secs_f64() * 1000.0;
+                {
+                    backdrop_items.extend(
+                        configured_background_effect_elements_for_window(
+                            &mut *renderer,
+                            space,
+                            window_decorations,
+                            state.window_commit_times,
+                            state.window_source_damage,
+                            state.lower_layer_source_damage,
+                            state.upper_layer_source_damage,
+                            output,
+                            output_geo,
+                            scale,
+                            windows_top_to_bottom,
+                            below,
+                            force_visible,
+                            _window_index,
+                            window,
+                            if use_full_window_snapshot {
+                                1.0
+                            } else {
+                                visual_state.opacity
+                            },
+                            effect_config,
+                            false,
+                        )
+                        .into_iter()
+                        .map(|(order, element)| (order, element, true)),
+                    );
+                }
+                window_timing.backdrop_ms = backdrop_started_at.elapsed().as_secs_f64() * 1000.0;
                 let background_started_at = Instant::now();
                 for (order, element, render_as_backdrop) in backdrop_items.drain(..) {
                     if let Some(root_origin) = root_origin {
@@ -14586,9 +15933,7 @@ fn tty_window_stack_elements(
                         if crate::env_flag!("SHOJI_GAP_READBACK_DEBUG")
                             && !use_full_window_snapshot
                             && let Some(first_geometry) = items.first().map(|item| {
-                                smithay::backend::renderer::element::Element::geometry(
-                                    item, scale,
-                                )
+                                smithay::backend::renderer::element::Element::geometry(item, scale)
                             })
                         {
                             log_gap_readback_edge_probes(
@@ -14637,9 +15982,7 @@ fn tty_window_stack_elements(
                         if let Some(root_origin) = root_origin {
                             ordered_backdrop_elements.extend(
                                 transform_decoration_elements(
-                                    vec![decoration::DecorationSceneElements::Backdrop(
-                                        element,
-                                    )],
+                                    vec![decoration::DecorationSceneElements::Backdrop(element)],
                                     root_origin,
                                     composition_visual,
                                 )?
@@ -14674,40 +16017,32 @@ fn tty_window_stack_elements(
                     ordered_background_items.sort_by_key(|(order, _)| *order);
                     for (order, element) in ordered_background_items {
                         if let Some(root_origin) = root_origin {
-                            let render_as_backdrop = matches!(
-                                element,
-                                decoration::DecorationSceneElements::Backdrop(_)
-                            );
-                            let debug_stable = if crate::env_flag!("SHOJI_GAP_DEBUG")
-                            {
+                            let render_as_backdrop =
+                                matches!(element, decoration::DecorationSceneElements::Backdrop(_));
+                            let debug_stable = if crate::env_flag!("SHOJI_GAP_DEBUG") {
                                 decoration_state
                                     .buffers
                                     .iter()
                                     .find(|buffer| buffer.order == order)
-                                    .map(|buffer| {
-                                        (buffer.stable_key.clone(), buffer.source_kind)
-                                    })
+                                    .map(|buffer| (buffer.stable_key.clone(), buffer.source_kind))
                             } else {
                                 None
                             };
-                            let pre_transform_geometry = if std::env::var_os("SHOJI_GAP_DEBUG")
-                                .is_some()
-                            {
-                                Some(smithay::backend::renderer::element::Element::geometry(
-                                    &element, scale,
-                                ))
-                            } else {
-                                None
-                            };
+                            let pre_transform_geometry =
+                                if std::env::var_os("SHOJI_GAP_DEBUG").is_some() {
+                                    Some(smithay::backend::renderer::element::Element::geometry(
+                                        &element, scale,
+                                    ))
+                                } else {
+                                    None
+                                };
                             let items = transform_decoration_elements(
                                 vec![element],
                                 root_origin,
                                 composition_visual,
                             )?;
-                            if let (
-                                Some((stable_key, source_kind)),
-                                Some(pre_transform_geometry),
-                            ) = (debug_stable, pre_transform_geometry)
+                            if let (Some((stable_key, source_kind)), Some(pre_transform_geometry)) =
+                                (debug_stable, pre_transform_geometry)
                             {
                                 let post_transform_geometry = items.first().map(|item| {
                                     smithay::backend::renderer::element::Element::geometry(
@@ -14787,7 +16122,7 @@ fn tty_window_stack_elements(
                     &mut *renderer,
                     space,
                     window_decorations,
-                    &output,
+                    output,
                     window,
                     if use_full_window_snapshot {
                         1.0
@@ -14812,14 +16147,13 @@ fn tty_window_stack_elements(
                         } else {
                             None
                         };
-                        let pre_transform_geometry =
-                            if crate::env_flag!("SHOJI_GAP_DEBUG") {
-                                Some(smithay::backend::renderer::element::Element::geometry(
-                                    &element, scale,
-                                ))
-                            } else {
-                                None
-                            };
+                        let pre_transform_geometry = if crate::env_flag!("SHOJI_GAP_DEBUG") {
+                            Some(smithay::backend::renderer::element::Element::geometry(
+                                &element, scale,
+                            ))
+                        } else {
+                            None
+                        };
                         let items = transform_text_elements(
                             vec![element],
                             root_origin,
@@ -14829,9 +16163,7 @@ fn tty_window_stack_elements(
                             (debug_stable, pre_transform_geometry)
                         {
                             let post_transform_geometry = items.first().map(|item| {
-                                smithay::backend::renderer::element::Element::geometry(
-                                    item, scale,
-                                )
+                                smithay::backend::renderer::element::Element::geometry(item, scale)
                             });
                             debug_ui_pre_geometries.push((
                                 order,
@@ -14863,11 +16195,9 @@ fn tty_window_stack_elements(
                             );
                         }
                         if use_full_window_snapshot {
-                            snapshot_ui_items
-                                .extend(items.into_iter().map(|item| (order, item)));
+                            snapshot_ui_items.extend(items.into_iter().map(|item| (order, item)));
                         } else {
-                            ordered_ui_elements
-                                .extend(items.into_iter().map(|item| (order, item)));
+                            ordered_ui_elements.extend(items.into_iter().map(|item| (order, item)));
                         }
                     }
                 }
@@ -14878,7 +16208,7 @@ fn tty_window_stack_elements(
                     &mut *renderer,
                     space,
                     window_decorations,
-                    &output,
+                    output,
                     window,
                     if use_full_window_snapshot {
                         1.0
@@ -14903,14 +16233,13 @@ fn tty_window_stack_elements(
                         } else {
                             None
                         };
-                        let pre_transform_geometry =
-                            if crate::env_flag!("SHOJI_GAP_DEBUG") {
-                                Some(smithay::backend::renderer::element::Element::geometry(
-                                    &element, scale,
-                                ))
-                            } else {
-                                None
-                            };
+                        let pre_transform_geometry = if crate::env_flag!("SHOJI_GAP_DEBUG") {
+                            Some(smithay::backend::renderer::element::Element::geometry(
+                                &element, scale,
+                            ))
+                        } else {
+                            None
+                        };
                         let items = transform_text_elements(
                             vec![element],
                             root_origin,
@@ -14920,9 +16249,7 @@ fn tty_window_stack_elements(
                             (debug_stable, pre_transform_geometry)
                         {
                             let post_transform_geometry = items.first().map(|item| {
-                                smithay::backend::renderer::element::Element::geometry(
-                                    item, scale,
-                                )
+                                smithay::backend::renderer::element::Element::geometry(item, scale)
                             });
                             debug_ui_pre_geometries.push((
                                 order,
@@ -14954,11 +16281,9 @@ fn tty_window_stack_elements(
                             );
                         }
                         if use_full_window_snapshot {
-                            snapshot_ui_items
-                                .extend(items.into_iter().map(|item| (order, item)));
+                            snapshot_ui_items.extend(items.into_iter().map(|item| (order, item)));
                         } else {
-                            ordered_ui_elements
-                                .extend(items.into_iter().map(|item| (order, item)));
+                            ordered_ui_elements.extend(items.into_iter().map(|item| (order, item)));
                         }
                     }
                 }
@@ -14969,17 +16294,12 @@ fn tty_window_stack_elements(
                 snapshot_ui_items.sort_by_key(|(order, _)| *order);
                 snapshot_backdrop_items.sort_by_key(|(order, _)| *order);
                 if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") {
-                    let first_backdrop =
-                        ordered_backdrop_elements.first().map(|(_, element)| {
-                            smithay::backend::renderer::element::Element::geometry(
-                                element, scale,
-                            )
-                        });
+                    let first_backdrop = ordered_backdrop_elements.first().map(|(_, element)| {
+                        smithay::backend::renderer::element::Element::geometry(element, scale)
+                    });
                     let first_snapshot_backdrop =
                         snapshot_backdrop_items.first().map(|(_, element)| {
-                            smithay::backend::renderer::element::Element::geometry(
-                                element, scale,
-                            )
+                            smithay::backend::renderer::element::Element::geometry(element, scale)
                         });
                     let first_ui = ordered_ui_elements.first().map(|(_, element)| {
                         smithay::backend::renderer::element::Element::geometry(element, scale)
@@ -15002,12 +16322,9 @@ fn tty_window_stack_elements(
                     );
                 }
                 if crate::env_flag!("SHOJI_GAP_DEBUG") {
-                    let first_backdrop =
-                        ordered_backdrop_elements.first().map(|(_, element)| {
-                            smithay::backend::renderer::element::Element::geometry(
-                                element, scale,
-                            )
-                        });
+                    let first_backdrop = ordered_backdrop_elements.first().map(|(_, element)| {
+                        smithay::backend::renderer::element::Element::geometry(element, scale)
+                    });
                     let first_fill = debug_background_geometries
                         .iter()
                         .filter(|(_, stable_key, source_kind, geometry)| {
@@ -15117,8 +16434,7 @@ fn tty_window_stack_elements(
                     );
                 }
                 let _client_end_len = snapshot_scene.len();
-                snapshot_scene
-                    .extend(snapshot_ui_items.into_iter().map(|(_, element)| element));
+                snapshot_scene.extend(snapshot_ui_items.into_iter().map(|(_, element)| element));
                 snapshot_scene.extend(
                     snapshot_backdrop_items
                         .into_iter()
@@ -15130,6 +16446,7 @@ fn tty_window_stack_elements(
                         window_location,
                         decoration.layout.root.rect,
                         decoration.content_clip,
+                        decoration.buffers.iter().map(|buffer| buffer.rect),
                     )
                 });
                 let snapshot_scene_signature =
@@ -15280,14 +16597,10 @@ fn tty_window_stack_elements(
                     let first_geometry = clipped.first().map(|element| match element {
                         window_render::WindowClipElement::Clipped(element)
                         | window_render::WindowClipElement::ColorConverted(element) => {
-                            smithay::backend::renderer::element::Element::geometry(
-                                element, scale,
-                            )
+                            smithay::backend::renderer::element::Element::geometry(element, scale)
                         }
                         window_render::WindowClipElement::Raw(element) => {
-                            smithay::backend::renderer::element::Element::geometry(
-                                element, scale,
-                            )
+                            smithay::backend::renderer::element::Element::geometry(element, scale)
                         }
                     });
                     let window_geometry = window.geometry();
@@ -15297,7 +16610,7 @@ fn tty_window_stack_elements(
                     let edge_delta = if let (Some(decoration), Some(first_geometry)) =
                         (window_decorations.get(window), first_geometry)
                     {
-                let snap_scale = Scale::from((
+                        let snap_scale = Scale::from((
                             scale.x * visual_state.scale.x.max(0.0),
                             scale.y * visual_state.scale.y.max(0.0),
                         ));
@@ -15315,9 +16628,8 @@ fn tty_window_stack_elements(
                             );
                         let expected_left = (snapped_clip.x as f64 * scale.x).round() as i32;
                         let expected_top = (snapped_clip.y as f64 * scale.y).round() as i32;
-                        let expected_right = ((snapped_clip.x + snapped_clip.width) as f64
-                            * scale.x)
-                            .round() as i32;
+                        let expected_right =
+                            ((snapped_clip.x + snapped_clip.width) as f64 * scale.x).round() as i32;
                         let expected_bottom = ((snapped_clip.y + snapped_clip.height) as f64
                             * scale.y)
                             .round() as i32;
@@ -15433,22 +16745,21 @@ fn tty_window_stack_elements(
                                     (
                                         client.loc.x - fill.loc.x,
                                         client.loc.y - (fill.loc.y + fill.size.h),
-                                        (client.loc.x + client.size.w)
-                                            - (fill.loc.x + fill.size.w),
+                                        (client.loc.x + client.size.w) - (fill.loc.x + fill.size.w),
                                         client.size.w - fill.size.w,
                                     )
                                 })
                             });
                         let content_clip_physical =
-                        window_decorations.get(window).and_then(|decoration| {
-                            let content_clip = decoration.content_clip?;
-                            let root_origin = root_physical_origin_precise(
-                                decoration.layout.root.rect,
-                                decoration.root_subpixel_offset,
-                                output_geo,
-                                scale,
-                            );
-                            let local_geometry =
+                            window_decorations.get(window).and_then(|decoration| {
+                                let content_clip = decoration.content_clip?;
+                                let root_origin = root_physical_origin_precise(
+                                    decoration.layout.root.rect,
+                                    decoration.root_subpixel_offset,
+                                    output_geo,
+                                    scale,
+                                );
+                                let local_geometry =
                                 crate::backend::visual::relative_physical_rect_from_root_precise(
                                     content_clip.rect_precise,
                                     decoration.layout.root.rect,
@@ -15456,14 +16767,14 @@ fn tty_window_stack_elements(
                                     output_geo,
                                     scale,
                                 );
-                            Some(smithay::utils::Rectangle::new(
-                                smithay::utils::Point::from((
-                                    root_origin.x + local_geometry.loc.x,
-                                    root_origin.y + local_geometry.loc.y,
-                                )),
-                                local_geometry.size,
-                            ))
-                        });
+                                Some(smithay::utils::Rectangle::new(
+                                    smithay::utils::Point::from((
+                                        root_origin.x + local_geometry.loc.x,
+                                        root_origin.y + local_geometry.loc.y,
+                                    )),
+                                    local_geometry.size,
+                                ))
+                            });
                         let frame_key = format!("{}:{}", output.name(), window_id);
                         let previous_client_state = previous_client_frame_state(
                             &frame_key,
@@ -15521,14 +16832,8 @@ fn tty_window_stack_elements(
                                 .filter_map(|(order, fill_key, source_kind, geometry)| {
                                     let fill_base = fill_key.strip_suffix(":fill")?;
                                     (ui_key.starts_with(fill_base)
-                                        && ui_key.as_bytes().get(fill_base.len())
-                                            == Some(&b'/'))
-                                    .then_some((
-                                        *order,
-                                        fill_key.clone(),
-                                        *source_kind,
-                                        *geometry,
-                                    ))
+                                        && ui_key.as_bytes().get(fill_base.len()) == Some(&b'/'))
+                                    .then_some((*order, fill_key.clone(), *source_kind, *geometry))
                                 })
                                 .max_by_key(|(_, fill_key, _, _)| fill_key.len())
                         };
@@ -15634,9 +16939,7 @@ fn tty_window_stack_elements(
                     );
                     if crate::env_flag!("SHOJI_GAP_DEBUG") {
                         let first_geometry = raw_elements.first().map(|element| {
-                            smithay::backend::renderer::element::Element::geometry(
-                                element, scale,
-                            )
+                            smithay::backend::renderer::element::Element::geometry(element, scale)
                         });
                         let first_src = raw_elements.first().map(|element| {
                             smithay::backend::renderer::element::Element::src(element)
@@ -15728,17 +17031,18 @@ fn tty_window_stack_elements(
                 if crate::env_flag!("SHOJI_GAP_READBACK_DEBUG")
                     && let Some(first_geometry) = transformed.first().map(|element| {
                         smithay::backend::renderer::element::Element::geometry(element, scale)
-                    }) {
-                        log_gap_readback_edge_probes(
-                            &mut *renderer,
-                            scale,
-                            &transformed,
-                            first_geometry,
-                            "client",
-                            &output.name(),
-                            &window_id,
-                        );
-                    }
+                    })
+                {
+                    log_gap_readback_edge_probes(
+                        &mut *renderer,
+                        scale,
+                        &transformed,
+                        first_geometry,
+                        "client",
+                        &output.name(),
+                        &window_id,
+                    );
+                }
                 transformed
             } else {
                 let surfaces = window_render::surface_elements(
@@ -15805,17 +17109,18 @@ fn tty_window_stack_elements(
                 if crate::env_flag!("SHOJI_GAP_READBACK_DEBUG")
                     && let Some(first_geometry) = transformed.first().map(|element| {
                         smithay::backend::renderer::element::Element::geometry(element, scale)
-                    }) {
-                        log_gap_readback_edge_probes(
-                            &mut *renderer,
-                            scale,
-                            &transformed,
-                            first_geometry,
-                            "client",
-                            &output.name(),
-                            &window_id,
-                        );
-                    }
+                    })
+                {
+                    log_gap_readback_edge_probes(
+                        &mut *renderer,
+                        scale,
+                        &transformed,
+                        first_geometry,
+                        "client",
+                        &output.name(),
+                        &window_id,
+                    );
+                }
                 transformed
             };
             window_timing.client_phase_ms =
@@ -15828,15 +17133,15 @@ fn tty_window_stack_elements(
                 // only taken when the visual transform is identity.
                 current_window_elements.extend(composed_window_popup_scene_elements(
                     &mut *renderer,
-                    &output,
+                    output,
                     output_geo,
                     scale,
                     window,
                     physical_location,
                     visual_state.opacity,
-                    &state.configured_popup_effects,
-                    &mut state.popup_effect_cache,
-                    &mut state.popup_framebuffer_effect_states,
+                    state.configured_popup_effects,
+                    state.popup_effect_cache,
+                    state.popup_framebuffer_effect_states,
                     state.configured_background_effect.as_ref(),
                 ));
             } else {
@@ -15854,8 +17159,7 @@ fn tty_window_stack_elements(
                 );
                 current_window_elements.extend(popup_elements);
             }
-            window_timing.popup_phase_ms =
-                popup_phase_started_at.elapsed().as_secs_f64() * 1000.0;
+            window_timing.popup_phase_ms = popup_phase_started_at.elapsed().as_secs_f64() * 1000.0;
             if output_render_debug_enabled() {
                 let title = window_decorations
                     .get(window)
@@ -15981,14 +17285,14 @@ fn tty_window_stack_elements(
                     &mut *renderer,
                     space,
                     window_decorations,
-                    &state.window_commit_times,
-                    &state.window_source_damage,
-                    &state.lower_layer_source_damage,
-                    &state.upper_layer_source_damage,
-                    &output,
+                    state.window_commit_times,
+                    state.window_source_damage,
+                    state.lower_layer_source_damage,
+                    state.upper_layer_source_damage,
+                    output,
                     output_geo,
                     scale,
-                    &windows_top_to_bottom,
+                    windows_top_to_bottom,
                     below,
                     force_visible,
                     _window_index,
@@ -16004,14 +17308,14 @@ fn tty_window_stack_elements(
                             &mut *renderer,
                             space,
                             window_decorations,
-                            &state.window_commit_times,
-                            &state.window_source_damage,
-                            &state.lower_layer_source_damage,
-                            &state.upper_layer_source_damage,
-                            &output,
+                            state.window_commit_times,
+                            state.window_source_damage,
+                            state.lower_layer_source_damage,
+                            state.upper_layer_source_damage,
+                            output,
                             output_geo,
                             scale,
-                            &windows_top_to_bottom,
+                            windows_top_to_bottom,
                             below,
                             force_visible,
                             _window_index,
@@ -16069,7 +17373,7 @@ fn tty_window_stack_elements(
                     &mut *renderer,
                     space,
                     window_decorations,
-                    &output,
+                    output,
                     window,
                     source_alpha,
                 )? {
@@ -16084,7 +17388,7 @@ fn tty_window_stack_elements(
                     &mut *renderer,
                     space,
                     window_decorations,
-                    &output,
+                    output,
                     window,
                     source_alpha,
                 )? {
@@ -16106,27 +17410,26 @@ fn tty_window_stack_elements(
                 );
             }
 
-            let (subsurfaces_above, subsurfaces_below, client_elements) =
-                if separate_subsurfaces {
-                    let groups = subsurface_groups_for_window(
-                        window,
-                        &mut *renderer,
-                        physical_location,
-                        scale,
-                        visual_state,
-                        visual_state.opacity,
-                    );
-                    let client_elements = client_elements
-                        .into_iter()
-                        .filter(|element| {
-                            !groups.ids.contains(
-                                smithay::backend::renderer::element::Element::id(element),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    // Each group: its (replaced) subsurfaces, then its behind effect.
-                    let mut render_group = |group: Vec<TtyRenderElements>,
-                                            placements: [&'static str; 2]| {
+            let (subsurfaces_above, subsurfaces_below, client_elements) = if separate_subsurfaces {
+                let groups = subsurface_groups_for_window(
+                    window,
+                    &mut *renderer,
+                    physical_location,
+                    scale,
+                    visual_state,
+                    visual_state.opacity,
+                );
+                let client_elements = client_elements
+                    .into_iter()
+                    .filter(|element| {
+                        !groups
+                            .ids
+                            .contains(smithay::backend::renderer::element::Element::id(element))
+                    })
+                    .collect::<Vec<_>>();
+                // Each group: its (replaced) subsurfaces, then its behind effect.
+                let mut render_group =
+                    |group: Vec<TtyRenderElements>, placements: [&'static str; 2]| {
                         let Some(decoration) = window_decorations.get_mut(window) else {
                             return group;
                         };
@@ -16135,7 +17438,7 @@ fn tty_window_stack_elements(
                             .and_then(|effect| {
                                 subsurface_effect_elements(
                                     &mut *renderer,
-                                    &output,
+                                    output,
                                     output_geo,
                                     scale,
                                     &window_id,
@@ -16150,7 +17453,7 @@ fn tty_window_stack_elements(
                         let mut elements = match replace_subsurfaces_slot.as_ref() {
                             Some(effect) => subsurface_effect_elements(
                                 &mut *renderer,
-                                &output,
+                                output,
                                 output_geo,
                                 scale,
                                 &window_id,
@@ -16165,18 +17468,18 @@ fn tty_window_stack_elements(
                         elements.extend(behind);
                         elements
                     };
-                    let above = render_group(
-                        groups.above,
-                        ["replace-subsurfaces-above", "behind-subsurfaces-above"],
-                    );
-                    let below = render_group(
-                        groups.below,
-                        ["replace-subsurfaces-below", "behind-subsurfaces-below"],
-                    );
-                    (above, below, client_elements)
-                } else {
-                    (Vec::new(), Vec::new(), client_elements)
-                };
+                let above = render_group(
+                    groups.above,
+                    ["replace-subsurfaces-above", "behind-subsurfaces-above"],
+                );
+                let below = render_group(
+                    groups.below,
+                    ["replace-subsurfaces-below", "behind-subsurfaces-below"],
+                );
+                (above, below, client_elements)
+            } else {
+                (Vec::new(), Vec::new(), client_elements)
+            };
             // Subsurfaces below the root belong between the client and its SSD.
             let client_element_count = client_elements.len();
             let mut original_window_body_elements: Vec<TtyRenderElements> = Vec::new();
@@ -16251,7 +17554,7 @@ fn tty_window_stack_elements(
                     })?;
                 window_effect_elements(
                     &mut *renderer,
-                    &output,
+                    output,
                     output_geo,
                     scale,
                     &window_id,
@@ -16273,7 +17576,9 @@ fn tty_window_stack_elements(
                 // Drawing them again here bypasses the shader's visibility mask.
                 if !separate_subsurfaces
                     && !matches!(
-                        replace_effect_slot.as_ref().map(|effect| &effect.effect.input),
+                        replace_effect_slot
+                            .as_ref()
+                            .map(|effect| &effect.effect.input),
                         Some(EffectInput::WindowSource(WindowSourceInclude::Full))
                     )
                 {
@@ -16348,6 +17653,39 @@ fn tty_window_stack_elements(
             let behind_root_surface_effects =
                 behind_root_surface_effect_slot.as_ref().and_then(|effect| {
                     let decoration = window_decorations.get(window)?;
+                    if effect.effect.supports_framebuffer_backdrop() {
+                        let rect = transformed_root_rect(
+                            decoration.layout.root.rect,
+                            decoration.visual_transform,
+                        );
+                        let frame_shape = window_effect_frame_shape(Some(decoration), effect);
+                        let decoration = window_decorations.get_mut(window)?;
+                        let state = decoration
+                            .shader_cache
+                            .entry(format!(
+                                "window-effect:behind-root-surface@{}",
+                                output.name()
+                            ))
+                            .or_default();
+                        return window_backdrop_effect_elements(
+                            &mut *renderer,
+                            state,
+                            output_geo,
+                            scale,
+                            rect,
+                            effect,
+                            frame_shape,
+                            visual_state.opacity,
+                        )
+                        .inspect_err(|error| {
+                            warn!(
+                                window_id = %window_id,
+                                ?error,
+                                "failed to build backdrop window behind-root-surface effect"
+                            );
+                        })
+                        .ok();
+                    }
                     let (rect, source_elements): (_, &[TtyRenderElements]) =
                         match &effect.effect.input {
                             EffectInput::WindowSource(WindowSourceInclude::Full) => (
@@ -16390,7 +17728,7 @@ fn tty_window_stack_elements(
                         })?;
                     window_effect_elements(
                         &mut *renderer,
-                        &output,
+                        output,
                         output_geo,
                         scale,
                         &window_id,
@@ -16418,31 +17756,61 @@ fn tty_window_stack_elements(
                 .cloned();
             let behind_effects = behind_effect_slot.as_ref().and_then(|effect| {
                 let decoration = window_decorations.get(window)?;
-                let (rect, source_elements): (_, &[TtyRenderElements]) =
-                    match &effect.effect.input {
-                        EffectInput::WindowSource(WindowSourceInclude::Full) => (
-                            transformed_root_rect(
-                                decoration.layout.root.rect,
-                                decoration.visual_transform,
-                            ),
-                            &full_window_source_elements,
+                if effect.effect.supports_framebuffer_backdrop() {
+                    let rect = transformed_root_rect(
+                        decoration.layout.root.rect,
+                        decoration.visual_transform,
+                    );
+                    let frame_shape = window_effect_frame_shape(Some(decoration), effect);
+                    let decoration = window_decorations.get_mut(window)?;
+                    let state = decoration
+                        .shader_cache
+                        .entry(format!("window-effect:behind@{}", output.name()))
+                        .or_default();
+                    return window_backdrop_effect_elements(
+                        &mut *renderer,
+                        state,
+                        output_geo,
+                        scale,
+                        rect,
+                        effect,
+                        frame_shape,
+                        visual_state.opacity,
+                    )
+                    .inspect_err(|error| {
+                        warn!(
+                            window_id = %window_id,
+                            ?error,
+                            "failed to build backdrop window behind effect"
+                        );
+                    })
+                    .ok();
+                }
+                let (rect, source_elements): (_, &[TtyRenderElements]) = match &effect.effect.input
+                {
+                    EffectInput::WindowSource(WindowSourceInclude::Full) => (
+                        transformed_root_rect(
+                            decoration.layout.root.rect,
+                            decoration.visual_transform,
                         ),
-                        EffectInput::WindowSource(WindowSourceInclude::RootSurface) => (
-                            transformed_rect(
-                                decoration.client_rect,
-                                decoration.layout.root.rect,
-                                decoration.visual_transform,
-                            ),
-                            &root_surface_source_elements,
+                        &full_window_source_elements,
+                    ),
+                    EffectInput::WindowSource(WindowSourceInclude::RootSurface) => (
+                        transformed_rect(
+                            decoration.client_rect,
+                            decoration.layout.root.rect,
+                            decoration.visual_transform,
                         ),
-                        _ => (
-                            transformed_root_rect(
-                                decoration.layout.root.rect,
-                                decoration.visual_transform,
-                            ),
-                            &current_window_elements,
+                        &root_surface_source_elements,
+                    ),
+                    _ => (
+                        transformed_root_rect(
+                            decoration.layout.root.rect,
+                            decoration.visual_transform,
                         ),
-                    };
+                        &current_window_elements,
+                    ),
+                };
                 let signature =
                     window_effect_signature("behind", rect, effect, scale, source_elements);
                 let (element_id, commit_counter) =
@@ -16454,23 +17822,23 @@ fn tty_window_stack_elements(
                         )
                     })?;
                 window_effect_elements(
-                &mut *renderer,
-                &output,
-                output_geo,
-                scale,
-                &window_id,
-                "behind",
-                element_id,
-                commit_counter,
-                rect,
-                effect,
-                window_effect_frame_shape(window_decorations.get(window), effect),
-                source_elements,
-            )
-            .inspect_err(|error| {
-                warn!(window_id = %window_id, ?error, "failed to build window behind effect");
-            })
-            .ok()
+                    &mut *renderer,
+                    output,
+                    output_geo,
+                    scale,
+                    &window_id,
+                    "behind",
+                    element_id,
+                    commit_counter,
+                    rect,
+                    effect,
+                    window_effect_frame_shape(window_decorations.get(window), effect),
+                    source_elements,
+                )
+                .inspect_err(|error| {
+                    warn!(window_id = %window_id, ?error, "failed to build window behind effect");
+                })
+                .ok()
             });
             let in_front_effect_slot = window_decorations
                 .get(window)
@@ -16479,31 +17847,31 @@ fn tty_window_stack_elements(
                 .cloned();
             let in_front_effects = in_front_effect_slot.as_ref().and_then(|effect| {
                 let decoration = window_decorations.get(window)?;
-                let (rect, source_elements): (_, &[TtyRenderElements]) =
-                    match &effect.effect.input {
-                        EffectInput::WindowSource(WindowSourceInclude::Full) => (
-                            transformed_root_rect(
-                                decoration.layout.root.rect,
-                                decoration.visual_transform,
-                            ),
-                            &full_window_source_elements,
+                let (rect, source_elements): (_, &[TtyRenderElements]) = match &effect.effect.input
+                {
+                    EffectInput::WindowSource(WindowSourceInclude::Full) => (
+                        transformed_root_rect(
+                            decoration.layout.root.rect,
+                            decoration.visual_transform,
                         ),
-                        EffectInput::WindowSource(WindowSourceInclude::RootSurface) => (
-                            transformed_rect(
-                                decoration.client_rect,
-                                decoration.layout.root.rect,
-                                decoration.visual_transform,
-                            ),
-                            &root_surface_source_elements,
+                        &full_window_source_elements,
+                    ),
+                    EffectInput::WindowSource(WindowSourceInclude::RootSurface) => (
+                        transformed_rect(
+                            decoration.client_rect,
+                            decoration.layout.root.rect,
+                            decoration.visual_transform,
                         ),
-                        _ => (
-                            transformed_root_rect(
-                                decoration.layout.root.rect,
-                                decoration.visual_transform,
-                            ),
-                            &current_window_elements,
+                        &root_surface_source_elements,
+                    ),
+                    _ => (
+                        transformed_root_rect(
+                            decoration.layout.root.rect,
+                            decoration.visual_transform,
                         ),
-                    };
+                        &current_window_elements,
+                    ),
+                };
                 let signature =
                     window_effect_signature("in-front", rect, effect, scale, source_elements);
                 let (element_id, commit_counter) =
@@ -16516,7 +17884,7 @@ fn tty_window_stack_elements(
                     })?;
                 window_effect_elements(
                     &mut *renderer,
-                    &output,
+                    output,
                     output_geo,
                     scale,
                     &window_id,
@@ -16546,7 +17914,7 @@ fn tty_window_stack_elements(
                     &mut *renderer,
                     window_decorations,
                     std::slice::from_ref(window),
-                    &output,
+                    output,
                     output_geo,
                     scale,
                     PopupLayer::Window,
@@ -16593,24 +17961,23 @@ fn tty_window_stack_elements(
 
             if primary
                 && let Some(decoration) = window_decorations.get(window)
-                && let Some(live_snapshot) =
-                    live_window_snapshots.get_mut(&decoration.snapshot.id)
+                && let Some(live_snapshot) = live_window_snapshots.get_mut(&decoration.snapshot.id)
             {
                 snapshot::retarget_snapshot_rect(live_snapshot, decoration.client_rect);
             }
             let should_seed_close_snapshot = primary
                 && window_decorations
-                .get(window)
-                .map(|decoration| {
-                    live_window_snapshots
-                        .get(&decoration.snapshot.id)
-                        .map(|snapshot| {
-                            snapshot.rect.width != decoration.client_rect.width
-                                || snapshot.rect.height != decoration.client_rect.height
-                        })
-                        .unwrap_or(true)
-                })
-                .unwrap_or(false);
+                    .get(window)
+                    .map(|decoration| {
+                        live_window_snapshots
+                            .get(&decoration.snapshot.id)
+                            .map(|snapshot| {
+                                snapshot.rect.width != decoration.client_rect.width
+                                    || snapshot.rect.height != decoration.client_rect.height
+                            })
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(false);
             if should_seed_close_snapshot {
                 let snapshot_capture_started_at = Instant::now();
                 timescope::scope!("tty live snapshot capture");
@@ -16635,7 +18002,9 @@ fn tty_window_stack_elements(
 
             // Content dirtiness is consumed by the transform-snapshot path above. The close
             // backup is seeded only when missing or resized, so client commits and workspace
-            // movement do not maintain a second full client texture.
+            // movement do not maintain a second full client texture. It is brought up to date
+            // right before the content can go away instead: on a close request, an unmap and
+            // the destruction of the window's surfaces (`backend::capture_live_snapshot_for_close`).
             if let Some(snapshot_id) = snapshot_id.as_ref() {
                 snapshot_dirty_window_ids.remove(snapshot_id);
             }
@@ -16678,4 +18047,262 @@ fn tty_window_stack_elements(
     stats.max_window_elapsed_ms = max_window_elapsed_ms;
     stats.max_window_id = max_window_id;
     Ok(())
+}
+
+/// Cross-GPU frames on real GPUs: what the output's GPU reads must match what it would have
+/// rendered itself. Needs two GPUs: `SHOJI_TEST_RENDER_NODE` (the render GPU, e.g. NVIDIA's
+/// `/dev/dri/renderD129`) and `SHOJI_TEST_SCANOUT_NODE` (the output's GPU).
+#[cfg(test)]
+mod cross_gpu_hardware_tests {
+    use super::*;
+    use smithay::{
+        backend::renderer::element::solid::SolidColorRenderElement,
+        output::{PhysicalProperties, Subpixel},
+        utils::DeviceFd,
+    };
+
+    const SIZE: (i32, i32) = (640, 400);
+
+    fn open(variable: &str) -> (Device<DrmDeviceFd>, GlesRenderer) {
+        let path = std::env::var(variable).unwrap_or_else(|_| panic!("set {variable}"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let fd = DrmDeviceFd::new(DeviceFd::from(std::os::fd::OwnedFd::from(file)));
+        let gbm = Device::new(fd).unwrap();
+        let egl = unsafe { EGLDisplay::new(gbm.clone()) }.unwrap();
+        let renderer = unsafe { GlesRenderer::new(EGLContext::new(&egl).unwrap()) }.unwrap();
+        (gbm, renderer)
+    }
+
+    fn output() -> Output {
+        let output = Output::new(
+            "cross-gpu-test".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = WlMode {
+            size: SIZE.into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(smithay::output::Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        output
+    }
+
+    /// `elements` rendered on `renderer`, read back row by row.
+    fn read_back<E: RenderElement<GlesRenderer>>(
+        renderer: &mut GlesRenderer,
+        elements: &[E],
+    ) -> Vec<u8> {
+        let size = Size::<i32, Buffer>::from(SIZE);
+        let mut texture =
+            Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, size).unwrap();
+        let mut framebuffer = renderer.bind(&mut texture).unwrap();
+        let mut tracker = OutputDamageTracker::new(SIZE, 1.0, Transform::Normal);
+        tracker
+            .render_output(
+                renderer,
+                &mut framebuffer,
+                0,
+                elements,
+                Color32F::new(0.0, 0.0, 0.0, 1.0),
+            )
+            .unwrap();
+        let mapping = renderer
+            .copy_framebuffer(&framebuffer, Rectangle::from_size(size), Fourcc::Abgr8888)
+            .unwrap();
+        renderer.map_texture(&mapping).unwrap().to_vec()
+    }
+
+    fn scene(square_x: i32, commit: &mut CommitCounter, id: &Id) -> Vec<SolidColorRenderElement> {
+        commit.increment();
+        vec![
+            // A red square near the top, over a blue bottom half: wrong way up or left
+            // behind where the square was, it shows.
+            SolidColorRenderElement::new(
+                id.clone(),
+                Rectangle::new((square_x, 20).into(), (100, 100).into()),
+                *commit,
+                Color32F::new(1.0, 0.0, 0.0, 1.0),
+                Kind::Unspecified,
+            ),
+            SolidColorRenderElement::new(
+                Id::new(),
+                Rectangle::new((0, SIZE.1 / 2).into(), (SIZE.0, SIZE.1 / 2).into()),
+                CommitCounter::default(),
+                Color32F::new(0.0, 0.0, 1.0, 1.0),
+                Kind::Unspecified,
+            ),
+        ]
+    }
+
+    fn differing_pixels(a: &[u8], b: &[u8]) -> usize {
+        a.chunks(4)
+            .zip(b.chunks(4))
+            .filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > 2))
+            .count()
+    }
+
+    #[test]
+    #[ignore = "needs two GPUs (SHOJI_TEST_RENDER_NODE, SHOJI_TEST_SCANOUT_NODE)"]
+    fn cross_gpu_frames_match_rendering_on_the_output_gpu() {
+        let (render_gbm, mut render) = open("SHOJI_TEST_RENDER_NODE");
+        let (_scanout_gbm, mut scanout) = open("SHOJI_TEST_SCANOUT_NODE");
+        let output = output();
+        let mut target = CrossGpuTarget::new(&render_gbm, &render, &output);
+        eprintln!(
+            "buffers: {}",
+            match target.buffers {
+                CrossGpuBuffers::Swapchain { .. } => "LINEAR swapchain",
+                CrossGpuBuffers::Window(_) => "LINEAR gbm window",
+            }
+        );
+        let id = Id::new();
+        let mut commit = CommitCounter::default();
+        for (frame, square_x) in [0, 300, 300, 120].into_iter().enumerate() {
+            let elements = scene(square_x, &mut commit, &id);
+            let expected = read_back(&mut scanout, &elements);
+            let (prepared, _) = prepare_cross_gpu_frame(
+                &mut target,
+                &mut render,
+                &mut scanout,
+                &output,
+                &elements,
+                Color32F::new(0.0, 0.0, 0.0, 1.0),
+            )
+            .unwrap();
+            if let CrossGpuFrame::Pending(sync) = prepared {
+                // The event loop waits on the exported fence; here the CPU does.
+                assert!(
+                    sync.export().is_some(),
+                    "the frame's fence cannot be exported"
+                );
+                sync.wait().unwrap();
+            }
+            let element = target.frame_element(&mut scanout, &output).unwrap();
+            let actual = read_back(&mut scanout, &[element]);
+            let differing = differing_pixels(&expected, &actual);
+            let row = |pixels: &[u8], y: i32| {
+                let offset = ((y * SIZE.0 + 50) * 4) as usize;
+                pixels[offset..offset + 4].to_vec()
+            };
+            eprintln!(
+                "frame {frame}: {differing} pixels differ; at x=50 y=50 expected {:?} got {:?}, \
+                 y=350 expected {:?} got {:?}",
+                row(&expected, 50),
+                row(&actual, 50),
+                row(&expected, 350),
+                row(&actual, 350),
+            );
+            assert_eq!(differing, 0, "frame {frame}");
+        }
+    }
+}
+
+/// The DRM CRTC that scans out `output`, with its device.
+fn output_crtc<'a>(state: &'a ShojiWM, output: &Output) -> Option<(&'a DrmDevice, crtc::Handle)> {
+    state.tty_backends.values().find_map(|backend| {
+        backend.surfaces.iter().find_map(|(crtc, surface)| {
+            (surface.output == *output).then(|| (backend.drm_output_manager.device(), *crtc))
+        })
+    })
+}
+
+/// Entries per channel of `output`'s gamma LUT; `None` for an output with no
+/// CRTC (nested) or a driver without one.
+pub fn output_gamma_size(state: &ShojiWM, output: &Output) -> Option<u32> {
+    let (device, crtc) = output_crtc(state, output)?;
+    crate::color::gamma_lut::crtc_gamma_size(device, crtc)
+}
+
+/// Load `ramps` into `output`'s gamma LUT, or its default for `None`.
+pub fn set_output_gamma(state: &ShojiWM, output: &Output, ramps: Option<&[u16]>) -> bool {
+    let Some((device, crtc)) = output_crtc(state, output) else {
+        return false;
+    };
+    match crate::color::gamma_lut::set_crtc_gamma(device, crtc, ramps) {
+        Ok(()) => {
+            debug!(
+                output = %output.name(),
+                entries = ramps.map_or(0, |ramps| ramps.len() / 3),
+                "applied gamma"
+            );
+            true
+        }
+        Err(error) => {
+            warn!(output = %output.name(), ?error, "could not set gamma");
+            false
+        }
+    }
+}
+
+/// Bring each DRM output's variable refresh rate in line with its `vrr`
+/// setting. A connector that does not report `vrr_capable` keeps it off.
+pub fn sync_output_vrr(state: &mut ShojiWM) {
+    let mut changed = false;
+    for backend in state.tty_backends.values_mut() {
+        let connectors: HashMap<crtc::Handle, connector::Handle> = backend
+            .drm_scanner
+            .crtcs()
+            .map(|(info, crtc)| (crtc, info.handle()))
+            .collect();
+        for (crtc, surface) in backend.surfaces.iter_mut() {
+            let SurfaceTarget::Drm(drm_output) = &surface.target else {
+                continue;
+            };
+            let Some(&connector) = connectors.get(crtc) else {
+                continue;
+            };
+            let name = surface.output.name();
+            let wanted = state
+                .runtime_output_configs
+                .get(&name)
+                .and_then(|config| config.vrr)
+                .unwrap_or(false);
+            let enabled = drm_output.with_compositor(|compositor| {
+                if compositor.vrr_enabled() == wanted {
+                    return wanted;
+                }
+                if wanted {
+                    match compositor.vrr_supported(connector) {
+                        Ok(VrrSupport::Supported | VrrSupport::RequiresModeset) => {}
+                        Ok(VrrSupport::NotSupported) => {
+                            warn!(output = %name, "vrr requested, but the connector is not vrr_capable");
+                            return false;
+                        }
+                        Err(error) => {
+                            warn!(output = %name, ?error, "could not read the connector's vrr support");
+                            return false;
+                        }
+                    }
+                }
+                match compositor.use_vrr(wanted) {
+                    Ok(()) => info!(output = %name, vrr = wanted, "variable refresh rate set"),
+                    Err(error) => warn!(output = %name, vrr = wanted, ?error, "could not set vrr"),
+                }
+                compositor.vrr_enabled()
+            });
+            if surface.vrr != enabled {
+                surface.vrr = enabled;
+                changed = true;
+            }
+        }
+    }
+    // The switch rides on the next commit (a modeset where the driver needs one); an idle
+    // output would not make one by itself.
+    if changed {
+        state.schedule_redraw();
+    }
 }

@@ -61,13 +61,14 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-### Rust 版のデフォルト設定
+### 以前のデフォルト設定の Rust 版
 
-デフォルト設定のすべてを Rust に移植した example があります。フローティングと
+以前のデフォルト設定（Material 3 Expressive に書き直す前）のすべてを Rust に移植した
+example があります。フローティングと
 タイリングを切り替えられるウィンドウマネージャ、キーバインド、バー向けの IPC、
 エフェクト、タイトルバーまで含みます。
 
-| TypeScript（`packages/config/src/`） | Rust（`src/shojiwm_rs/examples/default_config/`） |
+| TypeScript（書き直す前の `packages/config/src/`） | Rust（`src/shojiwm_rs/examples/default_config/`） |
 | --- | --- |
 | `index.tsx` | `main.rs` |
 | `window-manager.ts` | `window_manager.rs`、`workspace.rs` |
@@ -77,7 +78,7 @@ fn main() -> std::process::ExitCode {
 | `flip-3d.tsx` | `flip_3d.rs` |
 | `window-grid.tsx` | `window_grid.rs` |
 
-シェーダーとアイコンは `packages/config` のものをそのまま使います。ソースの
+シェーダーとアイコンは、隣の `assets/` にあります。ソースの
 チェックアウトから起動してください（`nix develop` の中か、
 [インストール](../getting-started/installation.md) の依存関係を入れた環境で）。
 
@@ -141,7 +142,9 @@ fn setup() {
 | `createIpcServer()` | `shojiwm_rs::ipc::IpcServer`（同じプロトコル） |
 | `COMPOSITOR.effect.background_effect = computed(..)` | `COMPOSITOR.effect.background_with(\|\| ..)` |
 | `COMPOSITOR.effect.overlay(output, { effect })` | `COMPOSITOR.effect.overlay(output, Overlay::new(effect))`（すぐ返る。await の代わりに `on_ready` / `on_closed`） |
+| `COMPOSITOR.session.configureLockBackground({ windowIds, layerIds })` | `COMPOSITOR.session.configure_lock_background(LockBackground { window_ids, layer_ids })` |
 | `COMPOSITOR.rendering.framePacing = ..` | `COMPOSITOR.rendering.frame_pacing(..)` / `frame_pacing_with(\|output\| ..)` |
+| `COMPOSITOR.gpu.selectRender((gpus) => ..)` / `COMPOSITOR.gpu.list` / `onChange` | `COMPOSITOR.gpu.select_render(\|gpus\| ..)` / `COMPOSITOR.gpu.list()` (signal) |
 | `COMPOSITOR.rendering.composition = (output) => <DefaultComposition />` | `COMPOSITOR.rendering.composition(\|output\| OutputStack::default_stacking())` |
 | `<Layers>`, `<Windows>`, `<Scene3D>`, `<Plane>`, `renderTexture()` | `Layers::new`、`Windows::all` / `Windows::only`、`Scene3D::new`、`Plane::new`、`RenderTexture::new` |
 | `COMPOSITOR.input.grab({ onKey, ... })` | `COMPOSITOR.input.grab(InputGrabOptions::new().on_key(..))` |

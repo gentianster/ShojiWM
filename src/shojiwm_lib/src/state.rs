@@ -35,7 +35,9 @@ use smithay::{
             RecvFlags, recv,
             sockopt::{socket_error, socket_peercred},
         },
-        wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationMode,
+        wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::{
+            Mode as KdeDecorationMode, OrgKdeKwinServerDecorationManager,
+        },
         wayland_server::{
             Display, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, GlobalId},
@@ -60,14 +62,13 @@ use smithay::{
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
         idle_notify::IdleNotifierState,
-        input_method::InputMethodManagerState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         presentation::PresentationState,
         relative_pointer::RelativePointerManagerState,
         selection::{
-            data_device::DataDeviceState, primary_selection::PrimarySelectionState,
-            wlr_data_control::DataControlState,
+            data_device::DataDeviceState, ext_data_control::DataControlState as ExtDataControlState,
+            primary_selection::PrimarySelectionState, wlr_data_control::DataControlState,
         },
         session_lock::{LockSurface, SessionLockManagerState},
         shell::kde::decoration::KdeDecorationState,
@@ -79,7 +80,6 @@ use smithay::{
         socket::ListeningSocketSource,
         text_input::TextInputManagerState,
         viewporter::ViewporterState,
-        virtual_keyboard::VirtualKeyboardManagerState,
         xdg_activation::XdgActivationState,
         xwayland_shell::XWaylandShellState,
     },
@@ -94,6 +94,9 @@ use crate::backend::tty::{
     apply_tty_output_mode, tty_connected_outputs, tty_output_available_modes,
 };
 use crate::backend::visual::{inverse_transform_point, transformed_rect, transformed_root_rect};
+use crate::runtime_api::{
+    HostMessage, ReloadPreparation, RuntimeBoot, RuntimeError, RuntimeHandle, RuntimeHost,
+};
 use crate::runtime_input::{
     RuntimeInputConfig, RuntimeInputConfigUpdate, RuntimeInputDeviceSnapshot,
     apply_config_to_libinput_devices, apply_keyboard_config, libinput_device_key,
@@ -112,9 +115,6 @@ use crate::runtime_process::{
     kill_runtime_service, should_restart_service, spawn_runtime_process,
 };
 use crate::runtime_workspace::RuntimeWorkspaceConfigUpdate;
-use crate::runtime_api::{
-    HostMessage, ReloadPreparation, RuntimeBoot, RuntimeError, RuntimeHandle, RuntimeHost,
-};
 use crate::ssd::{
     BackgroundEffectConfig, DecorationInteractionSnapshot, DecorationInteractionTarget,
     DecorationPointerMoveAsyncInvocation, LogicalPoint, LogicalRect,
@@ -263,6 +263,9 @@ pub struct PendingPointerInput {
     pub handled_at: Duration,
 }
 
+/// The clear colour when the config sets none.
+pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.08, 0.10, 0.13, 1.0];
+
 pub struct ShojiWM {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -291,8 +294,13 @@ pub struct ShojiWM {
     pub screencopy_state: crate::protocols::screencopy::ScreencopyManagerState,
     pub tearing_control_state: crate::protocols::tearing_control::TearingControlManagerState,
     pub output_power_manager_state: crate::protocols::output_power::OutputPowerManagerState,
+    pub gamma_control_manager_state: crate::protocols::gamma_control::GammaControlManagerState,
+    /// Gamma ramps a wlr-gamma-control client set, by output name.
+    pub gamma_ramps: HashMap<String, Vec<u16>>,
     /// Outputs whose panel is switched off (DPMS), by name; see [`crate::output_power`].
     pub powered_off_outputs: HashMap<String, crate::output_power::PoweredOffOutput>,
+    /// Outputs with no connector, in the order made (see [`crate::headless_output`]).
+    pub headless_outputs: Vec<Output>,
     pub color_management_state: crate::protocols::color_management::ColorManagementState,
     pub foreign_toplevel_list_state:
         smithay::wayland::foreign_toplevel_list::ForeignToplevelListState,
@@ -317,6 +325,15 @@ pub struct ShojiWM {
     pub active_idle_inhibit_labels: Vec<String>,
     pub session_lock_state: SessionLockManagerState,
     pub session_lock_active: bool,
+    /// What every output is cleared to under the scene.
+    pub clear_color: [f32; 4],
+    /// The lock object holding the current lock. While it is alive no other
+    /// client may lock (ext-session-lock-v1), which is what keeps a second
+    /// client from locking and then unlocking someone else's lock. `None` while
+    /// unlocked, and while started locked until the first locker takes over.
+    /// The config's first enable ran; `start_session_locked` no longer applies.
+    pub initial_config_enabled: bool,
+    pub session_locker: Option<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>,
     pub session_lock_surfaces: HashMap<String, LockSurface>,
     /// Live capture sessions, kept alive so dropping doesn't auto-send
     /// `stopped` to clients. Keyed by source id.
@@ -329,11 +346,15 @@ pub struct ShojiWM {
     pub hyprland_toplevel_export_state:
         crate::protocols::hyprland_toplevel_export::HyprlandToplevelExportState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
+    pub alpha_modifier_state: smithay::wayland::alpha_modifier::AlphaModifierState,
     pub fixes_state: FixesState,
     pub seat_state: SeatState<ShojiWM>,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     pub data_control_state: DataControlState,
+    /// `ext-data-control-v1`, the standard form of `wlr-data-control`:
+    /// clipboard managers such as Vicinae's history bind only this one.
+    pub ext_data_control_state: ExtDataControlState,
     pub popups: PopupManager,
 
     pub seat: Seat<Self>,
@@ -345,6 +366,10 @@ pub struct ShojiWM {
     pub tty_device_paths: HashMap<DrmNode, std::path::PathBuf>,
     /// The GPU clients render with (the one the linux-dmabuf global advertises). Never closed.
     pub tty_render_node: Option<DrmNode>,
+    /// Every GPU of the seat (TTY backend), opened or not, for `COMPOSITOR.gpu`.
+    pub tty_gpu_paths: HashMap<DrmNode, std::path::PathBuf>,
+    /// What `COMPOSITOR.gpu` reports; see `crate::gpu`.
+    pub gpus: Vec<crate::gpu::GpuSnapshot>,
     pub window_decorations: HashMap<Window, WindowDecorationState>,
     pub window_decoration_negotiations: crate::window_decoration::WindowDecorationNegotiationMap,
     pub window_primary_output_names: HashMap<Window, String>,
@@ -386,6 +411,17 @@ pub struct ShojiWM {
     /// winit renderer. There are no tty backends to try it on there.
     pub winit_dmabuf_import:
         Option<Box<dyn FnMut(&smithay::backend::allocator::dmabuf::Dmabuf) -> bool>>,
+    /// The nested (winit) session's renderer, for close snapshots taken between redraws
+    /// (`backend::capture_live_snapshot_for_close`).
+    pub winit_backend: Option<
+        std::rc::Rc<
+            std::cell::RefCell<
+                smithay::backend::winit::WinitGraphicsBackend<
+                    smithay::backend::renderer::gles::GlesRenderer,
+                >,
+            >,
+        >,
+    >,
     /// `linux-drm-syncobj-v1` (explicit sync). `None` when the primary GPU cannot wait on
     /// syncobj timelines. Without this, drivers that provide no implicit dma-buf fences (the
     /// NVIDIA proprietary driver) let the compositor sample a client buffer before the client
@@ -404,6 +440,10 @@ pub struct ShojiWM {
     pub damage_blink_capture_suppression: HashMap<String, u8>,
     pub runtime_poll_dirty: bool,
     pub runtime_dirty_window_ids: std::collections::HashSet<String>,
+    /// Windows marked dirty while a decoration refresh pass runs (by a host
+    /// message it drains, say): the pass must not clear them with the
+    /// windows it processed earlier, or their changes are never refreshed.
+    pub runtime_dirty_marked_during_refresh: Option<std::collections::HashSet<String>>,
     pub runtime_managed_only_window_ids: std::collections::HashSet<String>,
     pub runtime_node_only_window_ids: std::collections::HashSet<String>,
     pub runtime_scheduler_enabled: bool,
@@ -463,6 +503,8 @@ pub struct ShojiWM {
     pub runtime_process_entries: BTreeMap<String, RuntimeProcessEntry>,
     pub runtime_process_once_runs: HashMap<String, u64>,
     pub runtime_process_suppressed_services: HashMap<String, u64>,
+    pub runtime_process_spawn_backoff: HashMap<String, crate::runtime_process::ServiceSpawnBackoff>,
+    pub runtime_process_last_refresh_at: Option<Instant>,
     pub runtime_managed_services: BTreeMap<String, ManagedRuntimeService>,
     // Fire-and-forget children (Once/spawn) that aren't tracked anywhere
     // else. We don't need their exit status, just to reap them so they
@@ -471,6 +513,10 @@ pub struct ShojiWM {
     pub runtime_pending_reap: Vec<Child>,
     pub runtime_key_binding_entries: BTreeMap<String, RuntimeKeyBindingEntry>,
     pub runtime_key_bindings: Vec<CompiledRuntimeKeyBinding>,
+    /// The held `repeat` binding, if any (see `start_key_binding_repeat`).
+    pub key_binding_repeat: Option<crate::input::KeyBindingRepeat>,
+    /// The seat keyboard's (rate, delay), which smithay does not read back.
+    pub keyboard_repeat_info: (i32, i32),
     pub runtime_window_move_modifier: Option<RuntimePointerModifier>,
     pub pointer_regions: crate::runtime_pointer_region::PointerRegionTracker,
     /// `COMPOSITOR.cursor.setAppLockIgnored`.
@@ -486,13 +532,28 @@ pub struct ShojiWM {
     pub runtime_window_resize_modifier: Option<RuntimePointerModifier>,
     pub runtime_input_config: RuntimeInputConfig,
     pub runtime_applied_xkb_config: Option<crate::runtime_input::RuntimeKeyboardInputConfig>,
+    pub virtual_keyboards: HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        crate::virtual_keyboard::VirtualKeyboard,
+    >,
+    /// Set while the seat runs a virtual keyboard's keymap.
+    pub active_virtual_keymap: Option<crate::virtual_keyboard::ActiveVirtualKeymap>,
+    pub next_virtual_keymap_serial: u64,
+    /// Clients that asked for a `zwp_input_method_v2`.
+    pub input_method_clients:
+        std::collections::HashSet<smithay::reexports::wayland_server::backend::ClientId>,
     pub runtime_active_keyboard_device: Option<RuntimeInputDeviceSnapshot>,
     pub runtime_input_devices: BTreeMap<String, RuntimeInputDeviceSnapshot>,
     pub runtime_libinput_devices: HashMap<String, input::Device>,
     pub runtime_pointer_move_enabled: bool,
     pub runtime_pointer_move_async_enabled: bool,
+    pub pointer_dispatch: crate::pointer_dispatch::PointerDispatchQueue,
     pub runtime_gesture_swipe_enabled: bool,
     pub runtime_gesture_swipe_async_enabled: bool,
+    /// The config listens to touchpad pinches; the fingers of the one in
+    /// progress.
+    pub runtime_gesture_pinch_async_enabled: bool,
+    pub runtime_gesture_pinch_fingers: u32,
     /// The config listens to drag and drop (`COMPOSITOR.dnd.event.onStart`).
     pub runtime_dnd_enabled: bool,
     /// The drag in progress and the drag views the config shows.
@@ -503,14 +564,23 @@ pub struct ShojiWM {
     /// A key the grab took inside the keyboard filter, dispatched right after.
     pub pending_input_grab_key_event: Option<crate::runtime_input_grab::InputGrabEventSnapshot>,
     pub current_keyboard_modifiers: ModifiersState,
-    // Modifier-only tap detection (e.g. "Super"). If no other input occurs
-    // between press and release, the release is treated as a tap.
-    pub tap_pressed_keys: u32,
-    pub tap_armed_modifier: Option<crate::runtime_key_binding::ModifierClass>,
-    pub tap_interrupted: bool,
-    /// Event time (ms) the tap modifier was pressed, for `within`.
-    pub tap_armed_at: u32,
+    pub consumed_pointer_buttons: HashSet<(String, u32)>,
+    pub modifier_tap: crate::modifier_tap::ModifierTapTracker,
     pub pending_tap_binding_ids: Vec<String>,
+    /// A binding whose key the keyboard filter left to the client, run right
+    /// after.
+    pub non_consuming_key_binding_id: Option<String>,
+    /// A pointer focus refresh waits in an idle callback.
+    pub pointer_focus_refresh_queued: bool,
+    /// The lid switch's last state; `None` until one reports.
+    pub lid_closed: Option<bool>,
+    /// Whether `lid_closed` is the state the switch came up in rather than a
+    /// movement (see [`crate::lid_switch::LidSwitchSnapshot::initial`]).
+    pub lid_initial: bool,
+    /// Until when a lid toggle is a newly added switch reporting its state.
+    pub lid_switch_initial_until: Option<Instant>,
+    /// logind and the power supplies (see [`crate::power`]).
+    pub power: crate::power::PowerState,
     pub suggested_window_offset: Option<(i32, i32)>,
     pub async_asset_dirty: bool,
     pub configured_background_effect: Option<BackgroundEffectConfig>,
@@ -557,6 +627,8 @@ pub struct ShojiWM {
     pub pending_layer_surfaces: Vec<PendingLayerSurface>,
     pub pending_initial_focus_window_ids: HashSet<String>,
     pub window_keyboard_focus_owner: Option<WlSurface>,
+    /// Where the seat's keyboard was last seen, for the config.
+    pub(crate) keyboard_focus: crate::keyboard_focus::KeyboardFocus,
     /// The window that held the focus-owner slot immediately before the
     /// current one. Consulted by `elect_focus_successor` when the current
     /// owner disappears: short-lived helper toplevels (fcitx5-configtool maps
@@ -576,6 +648,10 @@ pub struct ShojiWM {
     /// one, and the config raised it on focus — after every unlock the two
     /// most recent windows swapped places (issue #92).
     pub session_lock_focus_owner: Option<WlSurface>,
+    /// The config took the keyboard from the window that had it
+    /// (`window.unfocus()`), and no window has been focused since. `unlock`
+    /// then leaves the keyboard with no window instead of electing one.
+    pub window_keyboard_focus_released: bool,
     pub window_keyboard_focus: Option<WlSurface>,
     /// Root surfaces of the windows the user has actually *used*, most recent
     /// first.
@@ -652,6 +728,10 @@ pub struct ShojiWM {
     /// `COMPOSITOR.cursor.overrideKind`: wins over the compositor's own
     /// overrides and the clients' cursors.
     pub config_cursor_override: Option<crate::cursor::CursorOverride>,
+    /// `COMPOSITOR.cursor.setTransform`; `None` is the identity.
+    pub config_cursor_transform: Option<crate::cursor::CursorTransform>,
+    pub cursor_transform_caches:
+        HashMap<String, crate::backend::cursor_transform::CursorTransformCache>,
     pub cursor_theme: Cursor,
     pub pointer_images: Vec<(Image, MemoryRenderBuffer)>,
     pub current_pointer_image: Option<Image>,
@@ -676,7 +756,10 @@ pub struct ShojiWM {
     pub xwayland_refresh_override_mhz: Arc<AtomicI32>,
 }
 
-pub(crate) fn logical_rect_intersects_output(rect: LogicalRect, output_geo: Rectangle<i32, Logical>) -> bool {
+pub(crate) fn logical_rect_intersects_output(
+    rect: LogicalRect,
+    output_geo: Rectangle<i32, Logical>,
+) -> bool {
     let left = rect.x.max(output_geo.loc.x);
     let top = rect.y.max(output_geo.loc.y);
     let right = (rect.x + rect.width).min(output_geo.loc.x + output_geo.size.w);
@@ -696,15 +779,12 @@ struct DetectedSubpixel(smithay::output::Subpixel);
 
 fn detected_subpixel(output: &Output) -> smithay::output::Subpixel {
     let user_data = output.user_data();
-    user_data.insert_if_missing_threadsafe(|| {
-        DetectedSubpixel(output.physical_properties().subpixel)
-    });
     user_data
-        .get::<DetectedSubpixel>()
-        .map_or_else(
-            || output.physical_properties().subpixel,
-            |detected| detected.0,
-        )
+        .insert_if_missing_threadsafe(|| DetectedSubpixel(output.physical_properties().subpixel));
+    user_data.get::<DetectedSubpixel>().map_or_else(
+        || output.physical_properties().subpixel,
+        |detected| detected.0,
+    )
 }
 
 /// A frame ticks the runtime for work due within this much past its presentation time;
@@ -725,7 +805,12 @@ impl ShojiWM {
         intern_dmabuf_feedback(&mut self.dmabuf_feedback_pool, feedback)
     }
 
-    fn output_auto_sort_key(output_name: &str) -> (i32, String) {
+    /// Built-in panels first, then other connectors by name, then headless
+    /// outputs in the order made.
+    fn output_auto_sort_key(&self, output_name: &str) -> (i32, usize, String) {
+        if let Some(index) = self.headless_output_index(output_name) {
+            return (2, index, String::new());
+        }
         let rank = if output_name.starts_with("eDP")
             || output_name.starts_with("LVDS")
             || output_name.starts_with("DSI")
@@ -734,10 +819,10 @@ impl ShojiWM {
         } else {
             1
         };
-        (rank, output_name.to_string())
+        (rank, 0, output_name.to_string())
     }
 
-    fn runtime_frame_sync_interval_ms(&self) -> u64 {
+    pub(crate) fn runtime_frame_sync_interval_ms(&self) -> u64 {
         self.space
             .outputs()
             .filter_map(|output| {
@@ -798,6 +883,18 @@ impl ShojiWM {
         let output = self.space.outputs().next().cloned();
         if let Some(output) = output {
             self.warp_cursor_to_output_center(&output);
+        }
+    }
+
+    /// The only writer of `session_lock_active` after construction: it also
+    /// updates the copy `lock_scene` keeps for the runtime threads (unlock
+    /// overlay creation), which must never disagree with it.
+    pub(crate) fn set_session_lock_active(&mut self, active: bool) {
+        self.session_lock_active = active;
+        crate::backend::lock_scene::set_locked(active);
+        // The releases of the keys down now go to the locker.
+        if active {
+            self.modifier_tap.reset();
         }
     }
 
@@ -986,20 +1083,21 @@ impl ShojiWM {
             });
 
         if let Some(keyboard) = self.seat.get_keyboard()
-            && keyboard.current_focus().as_ref() != focus.as_ref() {
-                self.publish_xwayland_positions();
-                keyboard.set_focus(self, focus, serial);
-            }
+            && keyboard.current_focus().as_ref() != focus.as_ref()
+        {
+            self.publish_xwayland_positions();
+            keyboard.set_focus(self, focus, serial);
+        }
     }
 
-    fn window_root_surface(window: &Window) -> Option<WlSurface> {
+    pub(crate) fn window_root_surface(window: &Window) -> Option<WlSurface> {
         if let Some(toplevel) = window.toplevel() {
             return Some(toplevel.wl_surface().clone());
         }
         window.x11_surface().and_then(|x11| x11.wl_surface())
     }
 
-    fn keyboard_focus_surface_root(surface: &WlSurface) -> WlSurface {
+    pub(crate) fn keyboard_focus_surface_root(surface: &WlSurface) -> WlSurface {
         let mut root = surface.clone();
         while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
             root = parent;
@@ -1046,6 +1144,7 @@ impl ShojiWM {
         _surface: Option<&WlSurface>,
     ) {
         let root = Self::window_root_surface(window);
+        self.window_keyboard_focus_released = false;
 
         if self.window_keyboard_focus_owner != root
             && let Some(previous) = self.window_keyboard_focus_owner.take()
@@ -1072,6 +1171,7 @@ impl ShojiWM {
             .find(|window| self.surface_belongs_to_window(window, surface))
             .and_then(Self::window_root_surface);
         if let Some(owner_root) = owner_root {
+            self.window_keyboard_focus_released = false;
             if self.window_keyboard_focus_owner.as_ref() != Some(&owner_root)
                 && let Some(previous) = self.window_keyboard_focus_owner.take()
             {
@@ -1087,10 +1187,11 @@ impl ShojiWM {
             && matches!(
                 layer.cached_state().keyboard_interactivity,
                 smithay::wayland::shell::wlr_layer::KeyboardInteractivity::OnDemand
-            ) {
-                self.layer_shell_on_demand_focus = Some(layer);
-                return;
-            }
+            )
+        {
+            self.layer_shell_on_demand_focus = Some(layer);
+            return;
+        }
 
         self.layer_shell_on_demand_focus = None;
     }
@@ -1136,8 +1237,7 @@ impl ShojiWM {
     }
 
     fn window_was_used_by_user(&self, window: &Window) -> bool {
-        Self::window_root_surface(window)
-            .is_some_and(|root| self.focus_chain.contains(&root))
+        Self::window_root_surface(window).is_some_and(|root| self.focus_chain.contains(&root))
     }
 
     /// Record that the user acted on `window`: a pointer press on it, a key
@@ -1489,13 +1589,29 @@ impl ShojiWM {
         let desired_focus = exclusive_layer_focus
             .or(on_demand_layer_focus)
             .or_else(|| self.window_keyboard_focus.clone());
-
-        self.sync_window_activated_states();
-
         let current_focus = self
             .seat
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus());
+
+        // While libwayland tears a client down its objects die one by one, but the client has
+        // already lost its client data: wayland-backend then panics inside the destructor on any
+        // event naming one of its still-alive objects, such as the `wl_keyboard.leave` for the
+        // client's other window. Destroy handlers (a closing animation activating the next
+        // window, say) reach here mid-teardown, so the focus moves once the client is gone.
+        if [current_focus.as_ref(), desired_focus.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|surface| surface.alive() && surface.client().is_none())
+        {
+            self.loop_handle.insert_idle(|state| {
+                state.update_keyboard_focus(SERIAL_COUNTER.next_serial());
+            });
+            return;
+        }
+
+        self.sync_window_activated_states();
+
         let focus_changed = current_focus.as_ref().map(|surface| surface.id())
             != desired_focus.as_ref().map(|surface| surface.id());
 
@@ -1510,6 +1626,23 @@ impl ShojiWM {
                     .set_focus(self, desired_focus, serial);
                 self.schedule_redraw();
             }
+        }
+        self.sync_keyboard_focus();
+    }
+
+    /// [`Self::update_keyboard_focus`] for when the role object of `surface` has just been
+    /// destroyed. When a whole client goes away, libwayland destroys its objects in id order, so
+    /// the surface can already be dead while the client's `wl_keyboard` is still alive; taking the
+    /// focus from it then sends `wl_keyboard.leave` naming a dead object, which wayland-backend
+    /// panics on inside the destructor, aborting the compositor. Once the client is gone its
+    /// keyboards are gone too, so in that case the focus moves after this dispatch.
+    pub fn update_keyboard_focus_after_destroy(&mut self, surface: &WlSurface) {
+        if surface.alive() {
+            self.update_keyboard_focus(SERIAL_COUNTER.next_serial());
+        } else {
+            self.loop_handle.insert_idle(|state| {
+                state.update_keyboard_focus(SERIAL_COUNTER.next_serial());
+            });
         }
     }
 
@@ -1578,14 +1711,20 @@ impl ShojiWM {
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
-        // The legacy KDE protocol announces this default when a client binds
-        // the manager, before any per-window metadata exists. Advertising
-        // Server here makes Firefox/Chromium construct an undecorated window
-        // up front, and some versions do not rebuild their full CSD after a
-        // later per-window Client response. Start from the Wayland-safe CSD
-        // baseline; COMPOSITOR.window.decoration.configure can still request
-        // SSD for each decoration object once the window is known.
-        let kde_decoration_state = KdeDecorationState::new::<Self>(&dh, KdeDecorationMode::Client);
+        // The legacy KDE protocol announces a default mode when a client
+        // binds the manager, before it has any window. Smithay's global sends
+        // one default to everyone, so it stays hidden; ShojiWM's own global
+        // (`KdeDecorationManagerGlobal`) asks the config per client instead
+        // and falls back to the CSD baseline. Smithay still handles requests
+        // on the bound manager and its decoration objects.
+        let kde_decoration_state =
+            KdeDecorationState::new_with_filter::<Self, _>(&dh, KdeDecorationMode::Client, |_| {
+                false
+            });
+        dh.create_global::<Self, OrgKdeKwinServerDecorationManager, _>(
+            1,
+            crate::window_decoration::KdeDecorationManagerGlobal,
+        );
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let popups = PopupManager::default();
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
@@ -1604,6 +1743,9 @@ impl ShojiWM {
             crate::protocols::tearing_control::TearingControlManagerState::new::<Self>(&dh);
         let output_power_manager_state =
             crate::protocols::output_power::OutputPowerManagerState::new::<Self>(&dh);
+        crate::protocols::virtual_pointer::VirtualPointerManagerState::new::<Self>(&dh);
+        let gamma_control_manager_state =
+            crate::protocols::gamma_control::GammaControlManagerState::new::<Self>(&dh);
         let color_management_state =
             crate::protocols::color_management::ColorManagementState::new::<Self>(&dh);
         let foreign_toplevel_list_state =
@@ -1615,6 +1757,7 @@ impl ShojiWM {
         let plasma_virtual_desktop_state =
             crate::plasma_virtual_desktop::PlasmaVirtualDesktopState::new(&dh);
         crate::xdg_toplevel_tag::init_xdg_toplevel_tag(&dh);
+        smithay::wayland::content_type::ContentTypeState::new::<Self>(&dh);
         let plasma_shell_state = crate::protocols::plasma_shell::PlasmaShellState::new(&dh);
         let ext_workspace_manager_state =
             crate::workspace_manager::ExtWorkspaceManagerState::new::<Self>(&dh);
@@ -1634,11 +1777,16 @@ impl ShojiWM {
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
+        // Smithay's WaylandSurfaceRenderElement multiplies its alpha by the
+        // surface's committed multiplier, so every path that draws a surface
+        // (windows, layers, popups, config snapshots and effects) honours it.
+        let alpha_modifier_state =
+            smithay::wayland::alpha_modifier::AlphaModifierState::new::<Self>(&dh);
         let fixes_state = FixesState::new::<Self>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         TextInputManagerState::new::<Self>(&dh);
-        InputMethodManagerState::new::<Self, _>(&dh, |_client| true);
-        VirtualKeyboardManagerState::new::<Self, _>(&dh, |_client| true);
+        crate::protocols::input_method::InputMethodManagerGlobal::create(&dh);
+        crate::protocols::virtual_keyboard::VirtualKeyboardManagerState::new::<Self>(&dh);
         RelativePointerManagerState::new::<Self>(&dh);
         PointerConstraintsState::new::<Self>(&dh);
 
@@ -1647,6 +1795,8 @@ impl ShojiWM {
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
         let data_control_state =
             DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+        let ext_data_control_state =
+            ExtDataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
 
         // A seat is a group of keyboards, pointer and touch devices.
         // A seat typically has a pointer and maintains a keyboard focus and a pointer focus.
@@ -1655,6 +1805,7 @@ impl ShojiWM {
 
         // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
         // You may want to track keyboard hot-plug in real compositor.
+        // Delay 200 ms, rate 25 Hz, as `keyboard_repeat_info` starts out.
         let keyboard = seat.add_keyboard(Default::default(), 200, 25).unwrap();
 
         // Sessions start with Num Lock on.
@@ -1684,7 +1835,11 @@ impl ShojiWM {
         let config_error_report = match config_runtime.preload() {
             Ok(()) => None,
             Err(error) => {
-                warn!(?error, runtime = config_runtime.name(), "failed to preload config");
+                warn!(
+                    ?error,
+                    runtime = config_runtime.name(),
+                    "failed to preload config"
+                );
                 Some(crate::config_error::ConfigErrorReport::initial_load(error))
             }
         };
@@ -1710,12 +1865,9 @@ impl ShojiWM {
                             height,
                             pixels,
                         } => {
-                            state.text_rasterizer.handle_async_ready(
-                                spec_hash,
-                                width,
-                                height,
-                                pixels,
-                            );
+                            state
+                                .text_rasterizer
+                                .handle_async_ready(spec_hash, width, height, pixels);
                             should_redraw = true;
                         }
                         AsyncAssetResult::TextMissing { spec_hash } => {
@@ -1727,12 +1879,9 @@ impl ShojiWM {
                             height,
                             pixels,
                         } => {
-                            state.icon_rasterizer.handle_async_ready(
-                                spec_hash,
-                                width,
-                                height,
-                                pixels,
-                            );
+                            state
+                                .icon_rasterizer
+                                .handle_async_ready(spec_hash, width, height, pixels);
                             should_redraw = true;
                         }
                         AsyncAssetResult::IconMissing { spec_hash } => {
@@ -1749,8 +1898,8 @@ impl ShojiWM {
             })
             .expect("Failed to init async asset worker.");
 
-        
-
+        // Mirrors `session_lock_active` below; see `set_session_lock_active`.
+        crate::backend::lock_scene::set_locked(runtime.start_locked());
         Self {
             start_time,
             display_handle: dh,
@@ -1778,7 +1927,10 @@ impl ShojiWM {
             screencopy_state,
             tearing_control_state,
             output_power_manager_state,
+            gamma_control_manager_state,
+            gamma_ramps: HashMap::new(),
             powered_off_outputs: HashMap::new(),
+            headless_outputs: Vec::new(),
             color_management_state,
             foreign_toplevel_list_state,
             wlr_foreign_toplevel_manager_state,
@@ -1795,17 +1947,24 @@ impl ShojiWM {
             idle_inhibited_surfaces: Vec::new(),
             active_idle_inhibit_labels: Vec::new(),
             session_lock_state,
-            session_lock_active: false,
+            // Started locked (a login screen made of the lock screen): only
+            // lock surfaces are drawn until a locker locks and unlocks.
+            session_lock_active: runtime.start_locked(),
+            clear_color: DEFAULT_CLEAR_COLOR,
+            session_locker: None,
+            initial_config_enabled: false,
             session_lock_surfaces: HashMap::new(),
             image_copy_capture_sessions: std::collections::HashMap::new(),
             image_copy_capture_pending: Vec::new(),
             hyprland_toplevel_export_state,
             single_pixel_buffer_state,
+            alpha_modifier_state,
             fixes_state,
             seat_state,
             data_device_state,
             primary_selection_state,
             data_control_state,
+            ext_data_control_state,
             popups,
             seat,
 
@@ -1813,6 +1972,8 @@ impl ShojiWM {
             tty_session: None,
             tty_device_paths: HashMap::new(),
             tty_render_node: None,
+            tty_gpu_paths: HashMap::new(),
+            gpus: Vec::new(),
             window_decorations: HashMap::new(),
             window_decoration_negotiations: HashMap::new(),
             window_primary_output_names: HashMap::new(),
@@ -1841,6 +2002,7 @@ impl ShojiWM {
             dmabuf_global: None,
             dmabuf_feedback_pool: Vec::new(),
             winit_dmabuf_import: None,
+            winit_backend: None,
             drm_syncobj_state: None,
             implicit_sync_trusted: false,
             background_effect_state,
@@ -1850,6 +2012,7 @@ impl ShojiWM {
             damage_blink_capture_suppression: HashMap::new(),
             runtime_poll_dirty: false,
             runtime_dirty_window_ids: Default::default(),
+            runtime_dirty_marked_during_refresh: None,
             runtime_managed_only_window_ids: Default::default(),
             runtime_node_only_window_ids: Default::default(),
             runtime_scheduler_enabled: false,
@@ -1882,10 +2045,14 @@ impl ShojiWM {
             runtime_process_entries: Default::default(),
             runtime_process_once_runs: Default::default(),
             runtime_process_suppressed_services: Default::default(),
+            runtime_process_spawn_backoff: Default::default(),
+            runtime_process_last_refresh_at: None,
             runtime_managed_services: Default::default(),
             runtime_pending_reap: Default::default(),
             runtime_key_binding_entries: Default::default(),
             runtime_key_bindings: Vec::new(),
+            key_binding_repeat: None,
+            keyboard_repeat_info: (25, 200),
             runtime_window_move_modifier: None,
             pointer_regions: Default::default(),
             app_lock_ignored_setting: false,
@@ -1895,24 +2062,35 @@ impl ShojiWM {
             runtime_window_resize_modifier: None,
             runtime_input_config: Default::default(),
             runtime_applied_xkb_config: None,
+            virtual_keyboards: HashMap::new(),
+            active_virtual_keymap: None,
+            next_virtual_keymap_serial: 0,
+            input_method_clients: Default::default(),
             runtime_active_keyboard_device: None,
             runtime_input_devices: Default::default(),
             runtime_libinput_devices: Default::default(),
             runtime_pointer_move_enabled: false,
             runtime_pointer_move_async_enabled: false,
+            pointer_dispatch: Default::default(),
             runtime_gesture_swipe_enabled: false,
             runtime_gesture_swipe_async_enabled: false,
+            runtime_gesture_pinch_async_enabled: false,
+            runtime_gesture_pinch_fingers: 0,
             runtime_dnd_enabled: false,
             dnd: Default::default(),
             runtime_gesture_swipe: None,
             runtime_input_grab: None,
             pending_input_grab_key_event: None,
             current_keyboard_modifiers: ModifiersState::default(),
-            tap_pressed_keys: 0,
-            tap_armed_modifier: None,
-            tap_interrupted: false,
-            tap_armed_at: 0,
+            consumed_pointer_buttons: HashSet::new(),
+            modifier_tap: Default::default(),
             pending_tap_binding_ids: Vec::new(),
+            non_consuming_key_binding_id: None,
+            pointer_focus_refresh_queued: false,
+            lid_closed: None,
+            lid_initial: false,
+            lid_switch_initial_until: None,
+            power: Default::default(),
             suggested_window_offset: None,
             async_asset_dirty: false,
             configured_background_effect: None,
@@ -1943,8 +2121,10 @@ impl ShojiWM {
             pending_layer_surfaces: Vec::new(),
             pending_initial_focus_window_ids: HashSet::new(),
             window_keyboard_focus_owner: None,
+            keyboard_focus: Default::default(),
             previous_window_keyboard_focus_owner: None,
             session_lock_focus_owner: None,
+            window_keyboard_focus_released: false,
             window_keyboard_focus: None,
             focus_chain: Vec::new(),
             user_input_in_flight: false,
@@ -1978,6 +2158,8 @@ impl ShojiWM {
             cursor_status: CursorImageStatus::default_named(),
             cursor_override: None,
             config_cursor_override: None,
+            config_cursor_transform: None,
+            cursor_transform_caches: Default::default(),
             cursor_theme: Cursor::load(),
             pointer_images: Vec::new(),
             current_pointer_image: None,
@@ -2602,7 +2784,11 @@ impl ShojiWM {
                 return enabled;
             }
             let enabled = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(|dir| std::path::Path::new(&dir).join("shoji-motion-trace").exists())
+                .map(|dir| {
+                    std::path::Path::new(&dir)
+                        .join("shoji-motion-trace")
+                        .exists()
+                })
                 .unwrap_or(false);
             cache.set((Some(Instant::now()), enabled));
             enabled
@@ -2688,15 +2874,15 @@ impl ShojiWM {
         let generation = self.runtime_schedule_timer_generation;
         let now_ms = Duration::from(self.clock.now()).as_secs_f64() * 1000.0;
         let delay = Duration::from_secs_f64((wake_at_ms - now_ms).max(0.0) / 1000.0);
-        let result = self
-            .loop_handle
-            .insert_source(Timer::from_duration(delay), move |_, _, state| {
-                state.record_event_source_wake("runtime-schedule");
-                if state.runtime_schedule_timer_generation == generation {
-                    state.run_runtime_schedule();
-                }
-                TimeoutAction::Drop
-            });
+        let result =
+            self.loop_handle
+                .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                    state.record_event_source_wake("runtime-schedule");
+                    if state.runtime_schedule_timer_generation == generation {
+                        state.run_runtime_schedule();
+                    }
+                    TimeoutAction::Drop
+                });
         if let Err(error) = result {
             debug!(?error, "failed to arm the runtime schedule timer");
         }
@@ -2717,9 +2903,10 @@ impl ShojiWM {
         // stays due on every tick; one tick per refresh period is as often as anything
         // could show it, and more would only spin the loop.
         let timer_wake = schedule.timer_due_ms.map(|due_ms| {
-            self.runtime_schedule_last_timer_tick_ms.map_or(due_ms, |last_ms| {
-                due_ms.max(last_ms + self.runtime_frame_sync_interval_ms() as f64)
-            })
+            self.runtime_schedule_last_timer_tick_ms
+                .map_or(due_ms, |last_ms| {
+                    due_ms.max(last_ms + self.runtime_frame_sync_interval_ms() as f64)
+                })
         });
         output_wakes.chain(timer_wake).min_by(f64::total_cmp)
     }
@@ -2793,7 +2980,10 @@ impl ShojiWM {
     /// `None` for a wall-clock timer tick.
     fn tick_runtime_scheduler_at(&mut self, force: bool, frame: Option<(&str, f64)>) -> u64 {
         let frame_time_ms = frame.map(|(_, time)| time);
-        self.sync_keyboard_layout();
+        self.sync_keyboard_state();
+        self.sync_lid_switch();
+        self.sync_gpu_state();
+        self.sync_keyboard_focus();
         self.refresh_runtime_processes();
         let managed_window_animation_active = !self.managed_window_animations.is_empty();
         if !force
@@ -3000,6 +3190,9 @@ impl ShojiWM {
             .insert_source(ping_source, |_, _, state| {
                 state.record_event_source_wake("runtime-host");
                 state.drain_runtime_host_messages();
+                if crate::backend::lock_scene::take_changed() {
+                    state.schedule_redraw();
+                }
                 state.tick_output_overlays();
                 state.schedule_output_overlay_tick();
                 if state.config_runtime.host().take_wake_request() {
@@ -3045,6 +3238,10 @@ impl ShojiWM {
                 HostMessage::OutputPower(request) => {
                     self.apply_runtime_output_power_request(request);
                 }
+                HostMessage::Power(request) => self.apply_runtime_power_request(request),
+                HostMessage::HeadlessOutput(request) => {
+                    self.apply_runtime_headless_output_request(request);
+                }
                 HostMessage::PointerHookResult(invocation) => {
                     let loop_handle = self.loop_handle.clone();
                     self.handle_runtime_pointer_move_async_invocation(invocation, &loop_handle);
@@ -3068,7 +3265,12 @@ impl ShojiWM {
                         self.schedule_redraw();
                     }
                 }
+                HostMessage::CursorTransform(transform) => {
+                    self.set_config_cursor_transform(transform)
+                }
                 HostMessage::DragView(command) => self.apply_drag_view_command(command),
+                HostMessage::StartLocked => self.start_session_locked(),
+                HostMessage::ClearColor(color) => self.set_clear_color(color),
                 HostMessage::BackgroundEffect(config) => {
                     if self.configured_background_effect != config {
                         self.configured_background_effect = config;
@@ -3089,27 +3291,46 @@ impl ShojiWM {
         if self.output_overlays.is_idle() {
             return crate::backend::overlay::deadline_interval_ms();
         }
-        let outputs: Vec<_> = self.space.outputs()
-            .filter(|output| self.runtime_output_render_enabled(&output.name())).cloned().collect();
-        let unavailable = self.session_lock_active || (!self.tty_backends.is_empty() && !self.tty_session_active);
+        let outputs: Vec<_> = self
+            .space
+            .outputs()
+            .filter(|output| {
+                self.runtime_output_render_enabled(&output.name())
+                    && !self.powered_off_outputs.contains_key(&output.name())
+            })
+            .cloned()
+            .collect();
+        let unavailable =
+            self.session_lock_active || (!self.tty_backends.is_empty() && !self.tty_session_active);
+        if !self.tty_backends.is_empty() && !self.tty_session_active {
+            crate::backend::overlay::close_all("Session paused");
+        }
         if self.output_overlays.tick(&outputs, unavailable) {
             self.schedule_redraw();
-            self.runtime_frame_sync_interval_ms().min(crate::backend::overlay::deadline_interval_ms())
-        } else { crate::backend::overlay::deadline_interval_ms() }
+            self.runtime_frame_sync_interval_ms()
+                .min(crate::backend::overlay::deadline_interval_ms())
+        } else {
+            crate::backend::overlay::deadline_interval_ms()
+        }
     }
 
     fn schedule_output_overlay_tick(&mut self) {
-        if self.output_overlay_timer_active || !crate::backend::overlay::any() { return; }
+        if self.output_overlay_timer_active || !crate::backend::overlay::any() {
+            return;
+        }
         let interval = self.runtime_frame_sync_interval_ms();
-        let result = self.loop_handle.insert_source(Timer::from_duration(Duration::from_millis(interval)), |_, _, state| {
-            let interval = state.tick_output_overlays();
-            if crate::backend::overlay::any() {
-                TimeoutAction::ToDuration(Duration::from_millis(interval))
-            } else {
-                state.output_overlay_timer_active = false;
-                TimeoutAction::Drop
-            }
-        });
+        let result = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(interval)),
+            |_, _, state| {
+                let interval = state.tick_output_overlays();
+                if crate::backend::overlay::any() {
+                    TimeoutAction::ToDuration(Duration::from_millis(interval))
+                } else {
+                    state.output_overlay_timer_active = false;
+                    TimeoutAction::Drop
+                }
+            },
+        );
         match result {
             Ok(_) => self.output_overlay_timer_active = true,
             Err(error) => {
@@ -3142,9 +3363,13 @@ impl ShojiWM {
 
     pub fn warmup_decoration_runtime(&mut self) {
         let snapshot = WaylandWindowSnapshot {
+            pid: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
+            foreign_toplevel_id: None,
+            tag: None,
+            content_type: None,
             id: "__warmup__".into(),
             title: "warmup".into(),
             app_id: Some("shoji_wm.warmup".into()),
@@ -3206,7 +3431,11 @@ impl ShojiWM {
     }
 
     fn report_hot_reload_error(&mut self, error: impl std::fmt::Debug + ToString) {
-        warn!(?error, runtime = self.config_runtime.name(), "failed to hot reload config");
+        warn!(
+            ?error,
+            runtime = self.config_runtime.name(),
+            "failed to hot reload config"
+        );
         self.config_error_report = Some(crate::config_error::ConfigErrorReport::hot_reload(error));
         self.schedule_redraw();
     }
@@ -3267,16 +3496,20 @@ impl ShojiWM {
         self.finalize_all_closing_snapshots("config-hot-reload");
 
         // The reloaded config knows nothing about a grab the old one held,
-        // nor about its drag views and cursor override.
+        // nor about its drag views and cursor override or transform.
         self.end_runtime_input_grab(None);
         self.dnd.reset_views(Instant::now());
         self.config_cursor_override = None;
+        self.set_config_cursor_transform(None);
+        self.set_clear_color(DEFAULT_CLEAR_COLOR);
         // The new config reports the hooks it listens to only when it has
         // any: start from none, so the old config's do not stay on.
         self.apply_runtime_event_config_update(RuntimeEventConfigUpdate::default());
         self.sync_runtime_display_state();
+        self.power_reload_starting();
         let reload_result = self.config_runtime.reload();
         self.drain_runtime_host_messages();
+        self.power_reload_finished(reload_result.is_ok());
         if let Err(error) = reload_result {
             self.report_hot_reload_failure(error);
             return;
@@ -3325,10 +3558,49 @@ impl ShojiWM {
         info!(runtime = self.config_runtime.name(), "hot reloaded config");
     }
 
+    fn set_config_cursor_transform(&mut self, transform: Option<crate::cursor::CursorTransform>) {
+        if self.config_cursor_transform == transform {
+            return;
+        }
+        self.config_cursor_transform = transform;
+        if transform.is_none() {
+            // Nothing draws from the untransformed cursor textures until a
+            // transform is set again, which redraws them anyway.
+            self.cursor_transform_caches.clear();
+        }
+        self.schedule_redraw();
+    }
+
+    fn set_clear_color(&mut self, color: [f32; 4]) {
+        if self.clear_color != color {
+            self.clear_color = color;
+            // The damage trackers only repaint what changed; the clear shows
+            // wherever nothing is drawn.
+            self.request_full_damage();
+            self.schedule_redraw();
+        }
+    }
+
+    /// `COMPOSITOR.session.startLocked`: lock before the first client runs.
+    /// Only the first config load gets here early enough (no client request
+    /// is dispatched before it); a hot reload must not lock a running session
+    /// with no locker in sight.
+    fn start_session_locked(&mut self) {
+        if self.initial_config_enabled {
+            info!("startLocked only applies when the compositor starts; ignored on reload");
+            return;
+        }
+        if !self.session_lock_active {
+            info!("session starts locked (config)");
+            self.set_session_lock_active(true);
+        }
+    }
+
     pub fn enable_initial_decoration_runtime(&mut self) {
         self.sync_runtime_display_state();
         let lifecycle_result = self.config_runtime.enable();
         self.drain_runtime_host_messages();
+        self.initial_config_enabled = true;
         if let Err(error) = lifecycle_result {
             warn!(?error, "failed to run initial config lifecycle");
             self.config_error_report =
@@ -3369,29 +3641,28 @@ impl ShojiWM {
                 // Prefer the DRM-backed list, which still carries each mode's
                 // pixel clock; fall back to the wl_output modes (no clock) for
                 // backends with no DRM behind them.
-                let available_modes = match crate::backend::tty::
-                    tty_output_available_mode_clocks(self, &name)
-                {
-                    Some(modes) => modes
-                        .into_iter()
-                        .map(|(mode, clock_khz)| OutputModeSnapshot {
-                            width: mode.size.w,
-                            height: mode.size.h,
-                            refresh_rate: mode.refresh as f64 / 1000.0,
-                            clock_khz: Some(clock_khz),
-                        })
-                        .collect::<Vec<_>>(),
-                    None => tty_output_available_modes(self, &name)
-                        .unwrap_or_else(|| output.modes())
-                        .into_iter()
-                        .map(|mode| OutputModeSnapshot {
-                            width: mode.size.w,
-                            height: mode.size.h,
-                            refresh_rate: mode.refresh as f64 / 1000.0,
-                            clock_khz: None,
-                        })
-                        .collect::<Vec<_>>(),
-                };
+                let available_modes =
+                    match crate::backend::tty::tty_output_available_mode_clocks(self, &name) {
+                        Some(modes) => modes
+                            .into_iter()
+                            .map(|(mode, clock_khz)| OutputModeSnapshot {
+                                width: mode.size.w,
+                                height: mode.size.h,
+                                refresh_rate: mode.refresh as f64 / 1000.0,
+                                clock_khz: Some(clock_khz),
+                            })
+                            .collect::<Vec<_>>(),
+                        None => tty_output_available_modes(self, &name)
+                            .unwrap_or_else(|| output.modes())
+                            .into_iter()
+                            .map(|mode| OutputModeSnapshot {
+                                width: mode.size.w,
+                                height: mode.size.h,
+                                refresh_rate: mode.refresh as f64 / 1000.0,
+                                clock_khz: None,
+                            })
+                            .collect::<Vec<_>>(),
+                    };
                 // Report the mode size in the output's transformed orientation
                 // so config-side logical-size math (`resolution / scale`) stays
                 // correct on rotated outputs. `availableModes` stay physical.
@@ -3428,20 +3699,44 @@ impl ShojiWM {
                         detected_subpixel: detected_subpixel(&output).into(),
                         hdr_supported: self
                             .output_color
-                            .get(
-                                &name,
-                            )
+                            .get(&name)
                             .is_some_and(|color| color.edid_hdr.is_some()),
+                        hdr_capabilities: self
+                            .output_color
+                            .get(&name)
+                            .and_then(|color| color.edid_hdr)
+                            .map(|edid| crate::ssd::HdrCapabilitiesSnapshot {
+                                pq: edid.supports_pq,
+                                hlg: edid.supports_hlg,
+                                max_luminance: edid.max_luminance,
+                                max_frame_average_luminance: edid.max_frame_avg_luminance,
+                                min_luminance: edid.min_luminance,
+                                max_sdr_luminance: edid.max_sdr_luminance,
+                            }),
+                        hdr: self
+                            .output_color
+                            .get(&name)
+                            .and_then(|color| match color.mode {
+                                crate::color::OutputColorMode::Hdr10 {
+                                    max_display_luminance,
+                                    min_display_luminance,
+                                    sdr_white_luminance,
+                                    ..
+                                } => Some(crate::ssd::HdrStateSnapshot {
+                                    max_luminance: max_display_luminance,
+                                    min_luminance: min_display_luminance,
+                                    sdr_luminance: sdr_white_luminance,
+                                }),
+                                crate::color::OutputColorMode::Sdr => None,
+                            }),
                         hdmi: self
                             .output_color
                             .get(&name)
                             .and_then(|color| color.hdmi_link)
-                            .map(|link| {
-                                crate::ssd::HdmiLinkSnapshot {
-                                    standard: link.standard(),
-                                    max_tmds_khz: link.max_tmds_khz,
-                                    max_bandwidth_gbps: link.max_bandwidth_gbps(),
-                                }
+                            .map(|link| crate::ssd::HdmiLinkSnapshot {
+                                standard: link.standard(),
+                                max_tmds_khz: link.max_tmds_khz,
+                                max_bandwidth_gbps: link.max_bandwidth_gbps(),
                             }),
                     },
                 )
@@ -3449,9 +3744,9 @@ impl ShojiWM {
             .collect()
     }
 
-    fn runtime_connected_outputs(&self) -> Vec<Output> {
+    pub(crate) fn runtime_connected_outputs(&self) -> Vec<Output> {
         let mut outputs = std::collections::BTreeMap::new();
-        for output in self.space.outputs() {
+        for output in self.space.outputs().chain(&self.headless_outputs) {
             outputs.insert(output.name(), output.clone());
         }
         for output in tty_connected_outputs(self) {
@@ -3614,10 +3909,13 @@ impl ShojiWM {
         }
 
         self.apply_runtime_output_subpixels(&outputs);
+        crate::backend::tty::sync_output_vrr(self);
 
         let mut extend_output_names = outputs
             .iter()
-            .filter(|&output| self.runtime_output_mode_setting(&output.name()) == RuntimeOutputMode::Extend)
+            .filter(|&output| {
+                self.runtime_output_mode_setting(&output.name()) == RuntimeOutputMode::Extend
+            })
             .map(|output| output.name())
             .collect::<std::collections::BTreeSet<_>>();
         if extend_output_names.is_empty()
@@ -3678,7 +3976,7 @@ impl ShojiWM {
             }
         }
 
-        auto_outputs.sort_by_key(|name| Self::output_auto_sort_key(name));
+        auto_outputs.sort_by_key(|name| self.output_auto_sort_key(name));
         let mut auto_cursor_x = manual_positions
             .iter()
             .filter_map(|(name, (x, _))| {
@@ -3738,6 +4036,7 @@ impl ShojiWM {
             self.output_capture_mirrors.remove(&name);
             self.hdr_pipelines.remove(&name);
             self.hdr_cursor_caches.remove(&name);
+            self.cursor_transform_caches.remove(&name);
             self.runtime_animation_outputs.remove(&name);
             self.layer_effect_evaluation_cache.remove(&name);
             self.popup_effect_evaluation_cache.remove(&name);
@@ -3853,14 +4152,15 @@ impl ShojiWM {
     }
 
     /// A panel backlight changed. HDR10 outputs whose SDR white follows the
-    /// backlight re-resolve it (see `crate::backlight`); nothing else cares.
+    /// backlight re-resolve it (see `crate::backlight`), and the config sees
+    /// the new SDR white in the output state.
     pub fn backlight_changed(&mut self) {
         let any_hdr = self
             .output_color
             .values()
             .any(|color| matches!(color.mode, crate::color::OutputColorMode::Hdr10 { .. }));
-        if any_hdr {
-            crate::backend::tty::refresh_tty_output_color_modes(self);
+        if any_hdr && crate::backend::tty::refresh_tty_output_color_modes(self) {
+            self.sync_runtime_display_state();
         }
     }
 
@@ -4010,6 +4310,7 @@ impl ShojiWM {
         self.runtime_pointer_move_async_enabled = update.pointer_move_async;
         self.runtime_gesture_swipe_enabled = update.gesture_swipe;
         self.runtime_gesture_swipe_async_enabled = update.gesture_swipe_async;
+        self.runtime_gesture_pinch_async_enabled = update.gesture_pinch_async;
     }
 
     pub fn consume_runtime_event_config(&mut self, update: Option<RuntimeEventConfigUpdate>) {
@@ -4082,7 +4383,11 @@ impl ShojiWM {
                 );
             }
             let already_dirty = self.runtime_dirty_window_ids.contains(&window_id);
-            if managed_only.contains(&window_id) && !already_dirty {
+            // Turns that only move a window stay managed-only together: a swipe
+            // sends more of them than there are frames.
+            if managed_only.contains(&window_id)
+                && (!already_dirty || self.runtime_managed_only_window_ids.contains(&window_id))
+            {
                 self.runtime_managed_only_window_ids
                     .insert(window_id.clone());
             } else {
@@ -4095,6 +4400,9 @@ impl ShojiWM {
                 self.runtime_node_only_window_ids.insert(window_id.clone());
             } else {
                 self.runtime_node_only_window_ids.remove(&window_id);
+            }
+            if let Some(marked) = &mut self.runtime_dirty_marked_during_refresh {
+                marked.insert(window_id.clone());
             }
             self.runtime_dirty_window_ids.insert(window_id);
         }
@@ -4167,11 +4475,18 @@ impl ShojiWM {
     pub fn apply_runtime_process_config_update(&mut self, update: RuntimeProcessConfigUpdate) {
         self.runtime_process_config_generation =
             self.runtime_process_config_generation.saturating_add(1);
-        self.runtime_process_entries = update
-            .entries
-            .into_iter()
-            .map(|entry| (entry.id().to_string(), entry))
-            .collect();
+        let previous_entries = std::mem::replace(
+            &mut self.runtime_process_entries,
+            update
+                .entries
+                .into_iter()
+                .map(|entry| (entry.id().to_string(), entry))
+                .collect(),
+        );
+        // A service the config changed gets a fresh attempt.
+        let entries = &self.runtime_process_entries;
+        self.runtime_process_spawn_backoff
+            .retain(|id, _| previous_entries.get(id) == entries.get(id));
         self.reconcile_runtime_processes();
     }
 
@@ -4197,6 +4512,18 @@ impl ShojiWM {
     }
 
     pub fn refresh_runtime_processes(&mut self) {
+        // The scheduler ticks once per frame while anything animates, but children do not
+        // need looking after that often: a service that keeps failing would be respawned
+        // on the main thread at the refresh rate.
+        const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+        if self
+            .runtime_process_last_refresh_at
+            .is_some_and(|at| at.elapsed() < REFRESH_INTERVAL)
+        {
+            return;
+        }
+        self.runtime_process_last_refresh_at = Some(Instant::now());
+
         let service_ids = self
             .runtime_managed_services
             .keys()
@@ -4246,14 +4573,15 @@ impl ShojiWM {
         // Reap fire-and-forget Once/spawn children as they exit. We don't
         // care about their exit status, just that they don't sit around as
         // zombies — same try_wait() polling as the Service loop above.
-        self.runtime_pending_reap.retain_mut(|child| match child.try_wait() {
-            Ok(Some(_status)) => false,
-            Ok(None) => true,
-            Err(error) => {
-                warn!(?error, "failed to poll fire-and-forget runtime process");
-                false
-            }
-        });
+        self.runtime_pending_reap
+            .retain_mut(|child| match child.try_wait() {
+                Ok(Some(_status)) => false,
+                Ok(None) => true,
+                Err(error) => {
+                    warn!(?error, "failed to poll fire-and-forget runtime process");
+                    false
+                }
+            });
 
         self.reconcile_runtime_processes();
     }
@@ -4294,9 +4622,10 @@ impl ShojiWM {
 
             if should_remove || should_restart {
                 if let Some(mut service) = self.runtime_managed_services.remove(&service_id)
-                    && let Err(error) = kill_runtime_service(&mut service) {
-                        warn!(?error, service_id, "failed to stop runtime service");
-                    }
+                    && let Err(error) = kill_runtime_service(&mut service)
+                {
+                    warn!(?error, service_id, "failed to stop runtime service");
+                }
                 self.runtime_process_suppressed_services.remove(&service_id);
             }
         }
@@ -4371,9 +4700,18 @@ impl ShojiWM {
                     {
                         continue;
                     }
+                    let now = Instant::now();
+                    if self
+                        .runtime_process_spawn_backoff
+                        .get(&service_id)
+                        .is_some_and(|backoff| !backoff.is_due(now))
+                    {
+                        continue;
+                    }
 
                     match spawn_runtime_process(launch, cwd.as_deref(), env) {
                         Ok(child) => {
+                            self.runtime_process_spawn_backoff.remove(&service_id);
                             self.runtime_process_suppressed_services.remove(&service_id);
                             self.runtime_managed_services.insert(
                                 service_id.clone(),
@@ -4386,7 +4724,25 @@ impl ShojiWM {
                             info!(process_id = %service_id, "started runtime managed service");
                         }
                         Err(error) => {
-                            warn!(?error, process_id = %service_id, "failed to start runtime managed service");
+                            let backoff = self
+                                .runtime_process_spawn_backoff
+                                .get(&service_id)
+                                .map_or_else(
+                                    || {
+                                        crate::runtime_process::ServiceSpawnBackoff::first_failure(
+                                            now,
+                                        )
+                                    },
+                                    |backoff| backoff.next_failure(now),
+                                );
+                            self.runtime_process_spawn_backoff
+                                .insert(service_id.clone(), backoff);
+                            warn!(
+                                ?error,
+                                process_id = %service_id,
+                                retry_in_secs = backoff.delay().as_secs(),
+                                "failed to start runtime managed service"
+                            );
                         }
                     }
                 }
@@ -4798,7 +5154,11 @@ impl ShojiWM {
         let root_surface = window
             .toplevel()
             .map(|surface| surface.wl_surface().clone())
-            .or_else(|| window.x11_surface().and_then(|surface| surface.wl_surface()));
+            .or_else(|| {
+                window
+                    .x11_surface()
+                    .and_then(|surface| surface.wl_surface())
+            });
         let Some(root_surface) = root_surface else {
             return true;
         };
@@ -4975,11 +5335,14 @@ impl ShojiWM {
     /// Whether some output's composition drew `window` by id last frame.
     pub fn window_drawn_by_composition(&self, window: &Window) -> bool {
         !self.composition_windows.is_empty()
-            && self.window_decorations.get(window).is_some_and(|decoration| {
-                self.composition_windows
-                    .values()
-                    .any(|ids| ids.contains(&decoration.snapshot.id))
-            })
+            && self
+                .window_decorations
+                .get(window)
+                .is_some_and(|decoration| {
+                    self.composition_windows
+                        .values()
+                        .any(|ids| ids.contains(&decoration.snapshot.id))
+                })
     }
 
     fn sorted_windows_top_to_bottom<'a, I>(&self, windows: I) -> Vec<&'a Window>
@@ -5265,19 +5628,20 @@ impl ShojiWM {
 
     pub fn note_xdg_popup_committed(&mut self, surface_id: u32) {
         if let Some(popup_debug) = self.popup_latency_debug.as_mut()
-            && popup_debug.surface_id == surface_id {
-                popup_debug.committed_at = Some(Duration::from(self.clock.now()));
-                if crate::env_flag!("SHOJI_XDG_POPUP_LATENCY_DEBUG") {
-                    tracing::info!(
-                        surface_id,
-                        created_to_commit_ms = popup_debug
-                            .committed_at
-                            .and_then(|commit| commit.checked_sub(popup_debug.created_at))
-                            .map(|delta| delta.as_secs_f64() * 1000.0),
-                        "xdg popup latency: committed"
-                    );
-                }
+            && popup_debug.surface_id == surface_id
+        {
+            popup_debug.committed_at = Some(Duration::from(self.clock.now()));
+            if crate::env_flag!("SHOJI_XDG_POPUP_LATENCY_DEBUG") {
+                tracing::info!(
+                    surface_id,
+                    created_to_commit_ms = popup_debug
+                        .committed_at
+                        .and_then(|commit| commit.checked_sub(popup_debug.created_at))
+                        .map(|delta| delta.as_secs_f64() * 1000.0),
+                    "xdg popup latency: committed"
+                );
             }
+        }
     }
 
     fn popup_kind_name(popup: &PopupKind) -> &'static str {
@@ -5740,6 +6104,17 @@ pub struct ClientState {
     identity: WaylandClientIdentity,
 }
 
+/// The pid of the process behind a Wayland client, from its socket
+/// credentials. `None` for an Xwayland bridge such as xwayland-satellite: the
+/// windows it carries belong to the X11 clients behind it.
+pub(crate) fn client_pid(client: &smithay::reexports::wayland_server::Client) -> Option<i32> {
+    let data = client.get_data::<ClientState>()?;
+    if data.xwayland_refresh_override {
+        return None;
+    }
+    data.identity.pid
+}
+
 impl ClientData for ClientState {
     fn initialized(&self, client_id: ClientId) {
         debug!(
@@ -5832,11 +6207,7 @@ impl WaylandClientIdentity {
         };
 
         let mut byte = [0_u8; 1];
-        let peer_state = match recv(
-            socket,
-            &mut byte,
-            RecvFlags::PEEK | RecvFlags::DONTWAIT,
-        ) {
+        let peer_state = match recv(socket, &mut byte, RecvFlags::PEEK | RecvFlags::DONTWAIT) {
             Ok((_, 0)) => "peer-closed".to_owned(),
             Ok((_, count)) => format!("peer-open-pending-data:{count}"),
             Err(error) if error == smithay::reexports::rustix::io::Errno::AGAIN => {
@@ -5918,7 +6289,7 @@ mod wayland_client_identity_tests {
 #[cfg(test)]
 mod subpixel_latch_tests {
     use super::detected_subpixel;
-    use crate::config::{resolve_output_subpixel, RuntimeOutputSubpixel};
+    use crate::config::{RuntimeOutputSubpixel, resolve_output_subpixel};
     use smithay::output::{Output, PhysicalProperties, Subpixel};
 
     fn output_with_detected(subpixel: Subpixel) -> Output {

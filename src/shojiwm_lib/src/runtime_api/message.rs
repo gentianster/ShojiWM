@@ -13,21 +13,25 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    keyboard_layout::KeyboardLayoutSnapshot,
+    gpu::{GpuSnapshot, RenderGpuChoice},
+    keyboard_focus::KeyboardFocusSnapshot,
+    keyboard_layout::{KeyboardLayoutSnapshot, KeyboardLocksSnapshot},
+    lid_switch::LidSwitchSnapshot,
+    power::{PowerStateSnapshot, ResumeSnapshot},
     runtime_input::RuntimeInputDeviceSnapshot,
     runtime_workspace::RuntimeWorkspaceActivateRequestSnapshot,
     ssd::{
-        BackgroundEffectConfig, DecorationNode, ShaderUniformValue, DecorationCachedEvaluationResult, DecorationEvaluationResult,
-        DecorationHandlerInvocation, DecorationKeyBindingInvocation,
+        BackgroundEffectConfig, DecorationCachedEvaluationResult, DecorationEvaluationResult,
+        DecorationHandlerInvocation, DecorationKeyBindingInvocation, DecorationNode,
         DecorationPointerMoveAsyncInvocation, DecorationSchedulerTick,
         DecorationWindowMoveInvocation, DecorationWindowResizeInvocation,
         DecorationWindowStateRequestInvocation, GestureSwipeEventSnapshot,
         LayerEffectEvaluationResult, PointerMoveEventSnapshot, PopupEffectEvaluationResult,
-        WaylandLayerSnapshot, WaylandOutputSnapshot, WaylandPopupSnapshot, WaylandWindowSnapshot,
-        WindowActivateRequestEventSnapshot, WindowDecorationDecisionSnapshot,
-        WindowDecorationPolicyContextSnapshot, WindowFullscreenRequestEventSnapshot,
-        WindowMaximizeRequestEventSnapshot, WindowMinimizeRequestEventSnapshot,
-        WindowMoveEventSnapshot, WindowResizeEventSnapshot,
+        ShaderUniformValue, WaylandLayerSnapshot, WaylandOutputSnapshot, WaylandPopupSnapshot,
+        WaylandWindowSnapshot, WindowActivateRequestEventSnapshot, WindowDecorationClientSnapshot,
+        WindowDecorationDecisionSnapshot, WindowDecorationPolicyContextSnapshot,
+        WindowFullscreenRequestEventSnapshot, WindowMaximizeRequestEventSnapshot,
+        WindowMinimizeRequestEventSnapshot, WindowMoveEventSnapshot, WindowResizeEventSnapshot,
     },
 };
 
@@ -41,6 +45,7 @@ pub enum RuntimeRequest<'a> {
     Input(InputRequest<'a>),
     Effect(EffectRequest<'a>),
     Workspace(WorkspaceRequest<'a>),
+    Gpu(GpuRequest<'a>),
 }
 
 /// Which clock a scheduler tick advances.
@@ -80,6 +85,11 @@ pub enum DecorationRequest<'a> {
     Policy {
         window: &'a WaylandWindowSnapshot,
         context: &'a WindowDecorationPolicyContextSnapshot,
+    },
+    /// The legacy KDE decoration manager's default mode for a client that
+    /// just bound it. GTK 3 decides on its own title bar from this alone.
+    KdeDefaultMode {
+        client: &'a WindowDecorationClientSnapshot,
     },
     /// A decoration node handler (button click, state change) fired.
     InvokeHandler {
@@ -122,7 +132,9 @@ pub enum WindowRequest<'a> {
 
 #[derive(Debug, Clone, Copy)]
 pub enum InputRequest<'a> {
-    KeyBinding { binding_id: &'a str },
+    KeyBinding {
+        binding_id: &'a str,
+    },
     PointerMove(&'a PointerMoveEventSnapshot),
     GestureSwipe(&'a GestureSwipeEventSnapshot),
     /// The pointer entered, left or pressed against a `defineRegion` region.
@@ -158,6 +170,15 @@ pub enum WorkspaceRequest<'a> {
     Activate(&'a RuntimeWorkspaceActivateRequestSnapshot),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum GpuRequest<'a> {
+    /// Which GPU composites everything. Asked once at startup, before any GPU
+    /// is opened and before `enable`, and only when there is more than one
+    /// GPU. Answered with [`RuntimeReply::RenderGpu`]; `Unhandled` keeps
+    /// ShojiWM's own pick (the GPU marked `is_render`).
+    SelectRender { gpus: &'a [GpuSnapshot] },
+}
+
 /// The direct answer to a [`RuntimeRequest`]. Side effects that are not part
 /// of the answer go through `RuntimeHost` instead.
 #[derive(Debug, Clone)]
@@ -175,6 +196,7 @@ pub enum RuntimeReply {
     BackgroundEffect(Option<BackgroundEffectConfig>),
     LayerEffects(LayerEffectEvaluationResult),
     PopupEffects(PopupEffectEvaluationResult),
+    RenderGpu(RenderGpuChoice),
     /// Handled, nothing to report.
     Done,
     /// The runtime does not implement this request; the compositor falls back
@@ -190,11 +212,27 @@ pub enum RuntimeEvent {
     /// Input devices changed.
     InputState(BTreeMap<String, RuntimeInputDeviceSnapshot>),
     KeyboardLayout(KeyboardLayoutSnapshot),
+    /// Caps Lock or Num Lock changed.
+    KeyboardLocks(KeyboardLocksSnapshot),
+    /// The laptop lid was closed or opened.
+    LidSwitch(LidSwitchSnapshot),
+    /// The GPUs changed: one was added or removed, or a display was
+    /// connected to or disconnected from one.
+    GpuState(Vec<GpuSnapshot>),
+    /// External power or logind's lid settings changed.
+    PowerState(PowerStateSnapshot),
+    /// The system came back from a suspend or hibernation.
+    Resume(ResumeSnapshot),
+    /// The seat's keyboard moved to another window, or off the windows, or
+    /// the window it is meant for is another.
+    KeyboardFocus(KeyboardFocusSnapshot),
     /// Pointer hook the config asked to receive asynchronously. A result, if
     /// any, comes back as `HostMessage::PointerHookResult`.
     PointerMove(PointerMoveEventSnapshot),
     /// Asynchronous gesture hook, same delivery as [`Self::PointerMove`].
     GestureSwipe(GestureSwipeEventSnapshot),
+    /// Touchpad pinches, delivered without waiting for a result.
+    GesturePinch(crate::ssd::GesturePinchEventSnapshot),
 }
 
 /// One change to a decoration tree the compositor already holds, returned by
@@ -249,4 +287,3 @@ impl CompositionPatch {
         }
     }
 }
-

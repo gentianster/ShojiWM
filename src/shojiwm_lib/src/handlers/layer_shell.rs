@@ -1,22 +1,22 @@
 use smithay::utils::SERIAL_COUNTER;
 use smithay::{
-    desktop::{LayerSurface, WindowSurfaceType, layer_map_for_output},
+    backend::renderer::buffer_dimensions,
+    desktop::{LayerSurface, WindowSurfaceType, find_popup_root_surface, layer_map_for_output},
     output::Output,
     reexports::wayland_server::{
         Resource,
         protocol::{wl_output, wl_surface::WlSurface},
     },
-    backend::renderer::buffer_dimensions,
     utils::{Buffer as BufferCoord, Logical, Rectangle, Size},
     wayland::{
         compositor::{
             BufferAssignment, Damage, SurfaceAttributes, get_children, get_parent, with_states,
         },
-        viewporter::ViewportCachedState,
         shell::wlr_layer::{
             KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData,
             WlrLayerShellHandler,
         },
+        viewporter::ViewportCachedState,
     },
 };
 use tracing::{debug, info, warn};
@@ -54,12 +54,21 @@ impl WlrLayerShellHandler for ShojiWM {
         _layer_kind: Layer,
         namespace: String,
     ) {
-        // A client may still hold the wl_output of a disconnected monitor; that
-        // Output is out of the space and would never render or close the layer.
+        // A client may still hold the wl_output of a disconnected monitor and
+        // ask for a layer on it before it handles the global's removal. That
+        // layer belongs to the gone output, so it is closed like the ones the
+        // removal closed, never placed on another output.
+        if let Some(wl_output) = &wl_output
+            && !Output::from_resource(wl_output)
+                .is_some_and(|output| self.space.outputs().any(|candidate| *candidate == output))
+        {
+            debug!(%namespace, "layer surface asked for a removed output; closing it");
+            surface.send_close();
+            return;
+        }
         let output = wl_output
             .as_ref()
             .and_then(Output::from_resource)
-            .filter(|output| self.space.outputs().any(|candidate| candidate == output))
             .or_else(|| {
                 let pos = self.seat.get_pointer()?.current_location();
                 let pos_i = pos.to_i32_floor();
@@ -117,7 +126,7 @@ impl WlrLayerShellHandler for ShojiWM {
             let mut map = layer_map_for_output(&output);
             map.unmap_layer(&layer);
             drop(map);
-            self.update_keyboard_focus(SERIAL_COUNTER.next_serial());
+            self.update_keyboard_focus_after_destroy(layer.wl_surface());
             self.schedule_redraw();
         } else if let Some(index) = self
             .pending_layer_surfaces
@@ -269,17 +278,18 @@ pub fn handle_commit(state: &mut ShojiWM, surface: &WlSurface, damage: LayerComm
             );
         }
         if crate::env_flag!("SHOJI_SOURCE_DAMAGE_DEBUG")
-            && let Some(geo) = layer_geo {
-                debug!(
-                    owner = %owner,
-                    layer_geo_loc = ?geo.loc,
-                    layer_geo_size = ?geo.size,
-                    output_loc = ?output_loc,
-                    global_loc_x = output_loc.x + geo.loc.x,
-                    global_loc_y = output_loc.y + geo.loc.y,
-                    "layer source damage stored (global coords)"
-                );
-            }
+            && let Some(geo) = layer_geo
+        {
+            debug!(
+                owner = %owner,
+                layer_geo_loc = ?geo.loc,
+                layer_geo_size = ?geo.size,
+                output_loc = ?output_loc,
+                global_loc_x = output_loc.x + geo.loc.x,
+                global_loc_y = output_loc.y + geo.loc.y,
+                "layer source damage stored (global coords)"
+            );
+        }
         let runtime_id = crate::ssd::layer_runtime_id(layer);
         let previous_rect = match layer_rect {
             Some(rect) => state.layer_source_rects.insert(runtime_id, rect),
@@ -298,15 +308,32 @@ pub fn handle_commit(state: &mut ShojiWM, surface: &WlSurface, damage: LayerComm
                 &mut state.upper_layer_source_damage
             }
         };
-        source_damage.extend(damage_rects.into_iter().map(|rect| crate::state::OwnedDamageRect {
-            owner: owner.clone(),
-            rect,
-        }));
+        source_damage.extend(
+            damage_rects
+                .into_iter()
+                .map(|rect| crate::state::OwnedDamageRect {
+                    owner: owner.clone(),
+                    rect,
+                }),
+        );
 
         let surface_id = layer.wl_surface().id().protocol_id();
         let keyboard_interactivity = layer.cached_state().keyboard_interactivity;
         let is_mapped = layer_geo.is_some();
         let was_mapped = state.mapped_on_demand_layer_surfaces.contains(&surface_id);
+        let holds_keyboard = state
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .is_some_and(|focus| {
+                // A popup grab of the layer moves the keyboard onto the popup.
+                let root = state
+                    .popups
+                    .find_popup(&focus)
+                    .and_then(|popup| find_popup_root_surface(&popup).ok())
+                    .unwrap_or(focus);
+                &root == layer.wl_surface()
+            });
 
         if matches!(
             keyboard_interactivity,
@@ -329,6 +356,13 @@ pub fn handle_commit(state: &mut ShojiWM, surface: &WlSurface, damage: LayerComm
                 {
                     state.layer_shell_on_demand_focus = Some(layer.clone());
                 }
+            } else if is_mapped
+                && holds_keyboard
+                && matches!(keyboard_interactivity, KeyboardInteractivity::OnDemand)
+            {
+                // A layer that held the keyboard as exclusive and now commits
+                // on-demand keeps it, as a shell panel expects after mapping.
+                state.layer_shell_on_demand_focus = Some(layer.clone());
             } else if !is_mapped {
                 state.mapped_on_demand_layer_surfaces.remove(&surface_id);
                 if state.layer_shell_on_demand_focus.as_ref() == Some(layer) {
@@ -458,9 +492,14 @@ fn layer_source_damage_rects(
             _ => vec![layer_rect],
         };
     };
-    let surface_rects = surface
-        .iter()
-        .map(|rect| (rect.loc.x as f64, rect.loc.y as f64, rect.size.w as f64, rect.size.h as f64));
+    let surface_rects = surface.iter().map(|rect| {
+        (
+            rect.loc.x as f64,
+            rect.loc.y as f64,
+            rect.size.w as f64,
+            rect.size.h as f64,
+        )
+    });
     // The buffer covers the whole surface (a root layer surface has no geometry
     // offset), whatever buffer scale or viewport destination maps one to the other.
     let buffer_rects = buffer_size.iter().flat_map(|size| {

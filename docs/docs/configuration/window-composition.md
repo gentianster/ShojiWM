@@ -64,12 +64,50 @@ or map it as `window.isFocused((f) => f ? 'a' : 'b')`.
 | `isResizable`     | `boolean`                 | Client allows interactive resize             |
 | `isTransient`     | `boolean`                 | A child (dialog) of another window           |
 | `parentId`        | `string \| undefined`     | Parent window id, if transient               |
+| `foreignToplevelId` | `string \| undefined`   | The window's `ext-foreign-toplevel-list-v1` identifier, once mapped |
+| `tag`             | `string \| undefined`     | The client's `xdg-toplevel-tag-v1` tag, such as `"settings"` |
+| `contentType`     | `"photo" \| "video" \| "game" \| undefined` | What the client says it shows (`wp-content-type-v1`) |
 | `sizeConstraints` | `WindowSizeConstraints`   | Min/max size from the client                 |
 | `interaction`     | snapshot                  | Current pointer/drag interaction state       |
 
-Non-reactive helpers: `id` (stable string), `position` / `rect` (current logical
+Non-reactive helpers: `id` (stable string), `pid` (see below), `position` / `rect` (current logical
 geometry), `state` (per-window store — see [State & Signals](./state-and-signals.md)),
 `transform` (GPU transform), `animation` (see [Animations](./animations.md)).
+
+`id` is ShojiWM's own and is not the identifier taskbars and screen capture
+clients see. Those key a window by its `ext-foreign-toplevel-list-v1`
+`identifier` (which `ext-image-capture-source-v1` also captures by), and
+`foreignToplevelId` is that value, so a config can hand a client the window it
+means. In a Rust config it is `window.foreign_toplevel_id()`.
+
+A program with several kinds of window can tag each with `xdg-toplevel-tag-v1`
+(`"main window"`, `"settings"`, an overlay). The tag is not translated and stays
+the same across restarts, so it suits window rules that `appId` alone cannot
+express, such as floating one program's settings window only. It is `undefined`
+until the client sets one and follows later changes. In a Rust config it is
+`window.tag()`.
+
+`pid` is the process behind the window's client, read from the credentials of
+its Wayland socket, and `undefined` when unknown. Layer surfaces carry the same
+`pid` (`layer.pid` in a layer snapshot or `onCreateLayer`). In a Rust config it
+is `window.pid()` and the layer snapshot's `pid` field.
+
+- X11 windows normally have none. They come through xwayland-satellite, and the
+  bridge's process is not the window's. Only when ShojiWM falls back to running
+  Xwayland itself does an X11 window get a `pid`, from its `_NET_WM_PID`. The X11
+  client writes that value itself, so it can be wrong or name a process on
+  another host.
+- The `pid` is the process that connected, which is not always the one a config
+  spawned. A shell that does not `exec`, a launcher, or a program that opens its
+  windows from a child process each show up under a different pid, so a config
+  matching windows to what it launched may need to walk up the parent processes.
+
+A client can say what a surface shows with `wp-content-type-v1`: `"photo"`,
+`"video"` or `"game"`. `contentType` is that value for the window's main
+surface, and `undefined` when the client said nothing. It changes with the
+client's next commit, so a config can follow it, for example to change an
+output's settings while a game is focused. In a Rust config it is
+`window.content_type()`, a `WindowContentType`.
 
 ### Client-side and server-side decorations
 
@@ -122,14 +160,13 @@ The resolver runs synchronously when a decoration object is created, the
 client changes its preference, relevant metadata changes, or the TS config is
 reloaded. `context` contains:
 
-The legacy KDE decoration manager advertises CSD as its global default because
-that event is sent before per-window metadata exists. The app id may therefore
-still be empty during the first decoration request. Preserve the CSD baseline
-while it is empty, then apply the final per-app policy when metadata arrives,
-as in the example above. Sending an early SSD response can make clients such
-as Firefox or Chromium construct reduced window chrome that they do not fully
-rebuild after a later CSD response. The resolver must be side-effect free;
-window actions such as `focus()` are rejected in this context.
+The app id may still be empty during the first decoration request. Preserve
+the CSD baseline while it is empty, then apply the final per-app policy when
+metadata arrives, as in the example above. Sending an early SSD response can
+make some versions of Firefox or Chromium construct reduced window chrome that
+they do not fully rebuild after a later CSD response. The resolver must be
+side-effect free; window actions such as `focus()` are rejected in this
+context.
 
 | Property           | Meaning                                                             |
 | ------------------ | ------------------------------------------------------------------- |
@@ -153,6 +190,30 @@ draw, but cannot force the client to add or remove CSD. XWayland decoration is
 also observable as `protocol: 'xwayland'`, but is not negotiated through these
 Wayland protocols.
 
+#### GTK 3 applications
+
+GTK 3 applications such as Thunar do not use xdg-decoration. They decide on
+their own title bar once, at startup, from the default mode that the legacy
+KDE decoration manager announces when they connect, and they ignore later
+per-window answers from `configure`: forcing `server` on them only adds a
+second title bar. Choose that default with `kdeDefaultMode`:
+
+```ts
+COMPOSITOR.window.decoration.kdeDefaultMode((client) => "server");
+```
+
+The resolver runs once per client, as it connects and before it has any
+window, so it gets the process rather than a window: `pid`, `executable`
+(`/proc/<pid>/exe`, e.g. `/usr/bin/thunar`) and `command` (its arguments).
+A change applies to applications started afterwards. Without a resolver the
+default is `client`, which keeps every GTK 3 title bar.
+
+Applications that draw their own title bar anyway, such as Firefox or GTK
+header bar applications, still ask for CSD with `server` as the default; keep
+honoring `context.clientPreference` in `configure` for them. Forcing `server`
+on Firefox makes it request CSD over and over (the loop once pinned its CPU,
+see below) and leaves two title bars.
+
 For the legacy KDE protocol, ShojiWM suppresses repeated acknowledgements to
 prevent a client/compositor renegotiation loop. If eight identical requests
 arrive, it writes one warning to the compositor log for that loop; it does not
@@ -168,6 +229,8 @@ configure response required by that protocol.
 | `minimize()`                      | Minimize                                           |
 | `fullscreen()` / `unfullscreen()` | Toggle fullscreen                                  |
 | `focus()`                         | Give keyboard focus and raise                      |
+| `unfocus()`                       | Take keyboard focus away, giving it to no window   |
+| `focusOnRequest()`                | `focus()` for a window the user picked, from outside an input event (over the config's socket, after a timer or `await`); never refused for having opened earlier |
 | `scheduleAnimation(options)`      | Animate managed-window geometry                    |
 | `cancelAnimation(channel?)`       | Cancel a running animation                         |
 | `setCloseAnimationDuration(ms)`   | Delay surface destruction to fit a close animation |
@@ -192,9 +255,29 @@ Place one per window.
 | `opacity`        | `number`                 | `0.0`–`1.0`                                              |
 | `transform`      | `ManagedWindowTransform` | Extra GPU transform                                      |
 | `allowTearing`   | `boolean`                | Permit tearing while fullscreen + direct-scanout (games) |
+| `confinePointer` | `boolean`                | Keep the pointer inside the window while it has focus    |
 
 All props accept signals for reactive layout. `rect`, `zIndex`, etc. are usually
 driven by your window-manager logic.
+
+`opacity` multiplies with the alpha a client sets on its own surfaces through
+`wp_alpha_modifier_v1`: a window at `opacity` 0.5 whose client fades a surface
+to 0.5 shows that surface at 0.25. The same holds for layer-shell surfaces,
+popups and subsurfaces, and for every snapshot, effect and blur backdrop
+taken from them.
+
+`confinePointer` keeps the pointer inside the window's client area while the
+window has keyboard focus: motion that starts over the window stops at its edge,
+and the client still receives the relative motion. The client does not have to
+ask for it, which is what X11 games such as Minecraft need: they grab the
+pointer and warp it back to the centre, and without a confinement the cursor
+drifts out of the window between warps. Releasing app pointer locks
+(`COMPOSITOR.cursor.setAppLockIgnored`, `bindAppLockIgnoreModifier`) releases
+this too. Absolute devices such as tablets are not clamped.
+
+```tsx
+<ManagedWindow confinePointer={window.appId.value?.startsWith("Minecraft") === true}>
+```
 
 ## ClientWindow
 

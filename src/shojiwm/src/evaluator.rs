@@ -12,36 +12,24 @@ use std::{
 use tracing::{debug, info, warn};
 
 use crate::embedded_runtime::{
-    EmbeddedRuntime, EmbeddedRuntimeResponse, NativeCachedResponse,
-    NativeCompositionRequest, NativeCompositionUpdate, NativeEffectRequest, NativeEffectUpdate,
-    NativeInteractionRequest, NativeInteractionResponse, NativeSchedulerRequest,
-    NativeSchedulerResponse,
+    EmbeddedRuntime, EmbeddedRuntimeResponse, NativeCachedResponse, NativeCompositionRequest,
+    NativeCompositionUpdate, NativeEffectRequest, NativeEffectUpdate, NativeInteractionRequest,
+    NativeInteractionResponse, NativeSchedulerRequest, NativeSchedulerResponse,
 };
+use shojiwm_lib::runtime_api::{HostMessage, RuntimeConfigDelta, RuntimeHost};
 use shojiwm_lib::ssd::window_model::{
     GestureSwipeEventSnapshot, GestureSwipePhaseSnapshot, ManagedWindowState,
     PointerMoveEventSnapshot, WaylandLayerSnapshot, WaylandOutputSnapshot, WaylandPopupSnapshot,
-    WaylandWindowSnapshot,
-    WindowActivateRequestEventSnapshot, WindowDecorationDecisionSnapshot,
-    WindowDecorationPolicyContextSnapshot,
-    WindowFullscreenRequestEventSnapshot, WindowMaximizeRequestEventSnapshot,
-    WindowMinimizeRequestEventSnapshot, WindowMoveEventSnapshot, WindowResizeEventSnapshot,
+    WaylandWindowSnapshot, WindowActivateRequestEventSnapshot, WindowDecorationClientSnapshot,
+    WindowDecorationDecisionSnapshot, WindowDecorationModeSnapshot,
+    WindowDecorationPolicyContextSnapshot, WindowFullscreenRequestEventSnapshot,
+    WindowMaximizeRequestEventSnapshot, WindowMinimizeRequestEventSnapshot,
+    WindowMoveEventSnapshot, WindowResizeEventSnapshot,
 };
 use shojiwm_lib::ssd::{
     BackgroundEffectConfig, DecorationBridgeError, WindowEffectConfig, WindowTransform,
     decode_tree_json,
 };
-use shojiwm_lib::{
-    activation_environment::RuntimeEnvUpdates,
-    config::RuntimeDisplayConfigUpdate,
-    keyboard_layout::KeyboardLayoutSnapshot,
-    runtime_debug::RuntimeDebugConfigUpdate,
-    runtime_input::{RuntimeInputConfigUpdate, RuntimeInputDeviceSnapshot},
-    runtime_key_binding::RuntimeKeyBindingConfigUpdate,
-    runtime_pointer::RuntimePointerConfigUpdate,
-    runtime_process::{RuntimeProcessAction, RuntimeProcessConfigUpdate},
-    runtime_workspace::{RuntimeWorkspaceActivateRequestSnapshot, RuntimeWorkspaceConfigUpdate},
-};
-use shojiwm_lib::runtime_api::{HostMessage, RuntimeConfigDelta, RuntimeHost};
 use shojiwm_lib::ssd::{
     DecorationCachedEvaluationResult, DecorationEvaluationError, DecorationEvaluationResult,
     DecorationEvaluator, DecorationGestureSwipeAsyncInvocation, DecorationHandlerInvocation,
@@ -51,6 +39,21 @@ use shojiwm_lib::ssd::{
     PopupEffectEvaluationResult, RuntimeEventConfigUpdate, RuntimeLayerEffectAssignment,
     RuntimePopupEffectAssignment, RuntimeWindowAction, validate_layer_effect_config,
     validate_popup_effect_config,
+};
+use shojiwm_lib::{
+    activation_environment::RuntimeEnvUpdates,
+    config::RuntimeDisplayConfigUpdate,
+    gpu::{GpuSnapshot, RenderGpuChoice},
+    keyboard_focus::KeyboardFocusSnapshot,
+    keyboard_layout::KeyboardLayoutSnapshot,
+    lid_switch::LidSwitchSnapshot,
+    power::{PowerStateSnapshot, ResumeSnapshot},
+    runtime_debug::RuntimeDebugConfigUpdate,
+    runtime_input::{RuntimeInputConfigUpdate, RuntimeInputDeviceSnapshot},
+    runtime_key_binding::RuntimeKeyBindingConfigUpdate,
+    runtime_pointer::RuntimePointerConfigUpdate,
+    runtime_process::{RuntimeProcessAction, RuntimeProcessConfigUpdate},
+    runtime_workspace::{RuntimeWorkspaceActivateRequestSnapshot, RuntimeWorkspaceConfigUpdate},
 };
 
 fn managed_rect_debug_enabled() -> bool {
@@ -66,6 +69,13 @@ pub struct EmbeddedDecorationEvaluator {
     display_state: Arc<Mutex<std::collections::BTreeMap<String, WaylandOutputSnapshot>>>,
     input_state: Arc<Mutex<std::collections::BTreeMap<String, RuntimeInputDeviceSnapshot>>>,
     keyboard_layout: Arc<Mutex<Option<KeyboardLayoutSnapshot>>>,
+    lid_switch: Arc<Mutex<Option<LidSwitchSnapshot>>>,
+    power_state: Arc<Mutex<Option<PowerStateSnapshot>>>,
+    gpu_state: Arc<Mutex<Option<Vec<GpuSnapshot>>>>,
+    /// A resume the config has not heard of yet; resumes between two ticks
+    /// come as one.
+    pending_resume: Arc<Mutex<Option<ResumeSnapshot>>>,
+    keyboard_focus: Arc<Mutex<Option<KeyboardFocusSnapshot>>>,
     runtime_state_generation: Arc<AtomicU64>,
     pointer_move_async: Arc<PointerMoveAsyncDispatcher>,
     host: RuntimeHost,
@@ -109,6 +119,10 @@ struct EmbeddedDecorationRuntime {
     host: RuntimeHost,
     last_sent_runtime_state_generation: u64,
     last_sent_keyboard_layout: Option<KeyboardLayoutSnapshot>,
+    last_sent_lid_switch: Option<LidSwitchSnapshot>,
+    last_sent_power_state: Option<PowerStateSnapshot>,
+    last_sent_gpu_state: Option<Vec<GpuSnapshot>>,
+    last_sent_keyboard_focus: Option<KeyboardFocusSnapshot>,
 }
 
 #[derive(serde::Serialize)]
@@ -127,6 +141,17 @@ enum RuntimeRequest<'a> {
         display_state: &'a std::collections::BTreeMap<String, WaylandOutputSnapshot>,
         #[serde(rename = "inputState")]
         input_state: &'a std::collections::BTreeMap<String, RuntimeInputDeviceSnapshot>,
+    },
+    KdeDecorationDefault {
+        #[serde(rename = "requestId")]
+        request_id: u64,
+        client: &'a WindowDecorationClientSnapshot,
+    },
+    SelectRenderGpu {
+        #[serde(rename = "requestId")]
+        request_id: u64,
+        gpus: &'a [GpuSnapshot],
+        environment: &'a std::collections::BTreeMap<String, String>,
     },
     WindowClosed {
         #[serde(rename = "requestId")]
@@ -175,6 +200,9 @@ enum RuntimeRequest<'a> {
         #[serde(rename = "windowId")]
         #[serde(skip_serializing_if = "Option::is_none")]
         window_id: Option<&'a str>,
+        #[serde(rename = "createName")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        create_name: Option<&'a str>,
         #[serde(rename = "nowMs")]
         now_ms: u64,
         #[serde(rename = "displayState")]
@@ -315,6 +343,18 @@ struct RuntimeWindowDecorationPolicyResponse {
     kind: String,
     ok: bool,
     decision: Option<WindowDecorationDecisionSnapshot>,
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RuntimeSelectRenderGpuResponse {
+    #[serde(rename = "requestId")]
+    request_id: u64,
+    kind: String,
+    ok: bool,
+    /// `None`: ShojiWM's own pick.
+    #[serde(rename = "gpuId")]
+    gpu_id: Option<String>,
     error: Option<String>,
 }
 
@@ -628,6 +668,8 @@ struct RuntimeLifecycleEnableResponse {
     process_config: Option<RuntimeProcessConfigUpdate>,
     #[serde(rename = "processActions")]
     process_actions: Option<Vec<RuntimeProcessAction>>,
+    #[serde(rename = "startLocked", default)]
+    start_locked: bool,
     error: Option<String>,
 }
 
@@ -881,6 +923,11 @@ impl EmbeddedDecorationEvaluator {
             display_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             input_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             keyboard_layout: Arc::new(Mutex::new(None)),
+            lid_switch: Arc::new(Mutex::new(None)),
+            power_state: Arc::new(Mutex::new(None)),
+            gpu_state: Arc::new(Mutex::new(None)),
+            pending_resume: Arc::new(Mutex::new(None)),
+            keyboard_focus: Arc::new(Mutex::new(None)),
             runtime_state_generation: Arc::new(AtomicU64::new(1)),
             pointer_move_async: Arc::new(PointerMoveAsyncDispatcher::default()),
             host: RuntimeHost::detached(),
@@ -896,6 +943,11 @@ impl EmbeddedDecorationEvaluator {
             display_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             input_state: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             keyboard_layout: Arc::new(Mutex::new(None)),
+            lid_switch: Arc::new(Mutex::new(None)),
+            power_state: Arc::new(Mutex::new(None)),
+            gpu_state: Arc::new(Mutex::new(None)),
+            pending_resume: Arc::new(Mutex::new(None)),
+            keyboard_focus: Arc::new(Mutex::new(None)),
             runtime_state_generation: Arc::new(AtomicU64::new(1)),
             pointer_move_async: Arc::new(PointerMoveAsyncDispatcher::default()),
             host: RuntimeHost::detached(),
@@ -938,11 +990,12 @@ impl EmbeddedDecorationEvaluator {
         display_state: std::collections::BTreeMap<String, WaylandOutputSnapshot>,
     ) {
         if let Ok(mut guard) = self.display_state.lock()
-            && *guard != display_state {
-                *guard = display_state;
-                self.runtime_state_generation
-                    .fetch_add(1, Ordering::Release);
-            }
+            && *guard != display_state
+        {
+            *guard = display_state;
+            self.runtime_state_generation
+                .fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn set_input_state(
@@ -950,11 +1003,12 @@ impl EmbeddedDecorationEvaluator {
         input_state: std::collections::BTreeMap<String, RuntimeInputDeviceSnapshot>,
     ) {
         if let Ok(mut guard) = self.input_state.lock()
-            && *guard != input_state {
-                *guard = input_state;
-                self.runtime_state_generation
-                    .fetch_add(1, Ordering::Release);
-            }
+            && *guard != input_state
+        {
+            *guard = input_state;
+            self.runtime_state_generation
+                .fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn set_keyboard_layout(&self, layout: KeyboardLayoutSnapshot) -> bool {
@@ -967,6 +1021,102 @@ impl EmbeddedDecorationEvaluator {
         false
     }
 
+    pub fn set_lid_switch(&self, lid: LidSwitchSnapshot) {
+        if let Ok(mut current) = self.lid_switch.lock() {
+            *current = Some(lid);
+        }
+    }
+
+    pub fn set_power_state(&self, state: PowerStateSnapshot) {
+        if let Ok(mut current) = self.power_state.lock() {
+            *current = Some(state);
+        }
+    }
+
+    pub fn set_gpu_state(&self, gpus: Vec<GpuSnapshot>) {
+        if let Ok(mut current) = self.gpu_state.lock() {
+            *current = Some(gpus);
+        }
+    }
+
+    /// `COMPOSITOR.gpu.selectRender`, asked before `onEnable`: loads the config
+    /// (with the environment `onEnable` would apply first) if it is not yet.
+    pub fn select_render_gpu(
+        &self,
+        gpus: &[GpuSnapshot],
+    ) -> Result<RenderGpuChoice, DecorationEvaluationError> {
+        let mut runtime_guard = self.runtime.lock().map_err(|_| {
+            DecorationEvaluationError::RuntimeProtocol("runtime mutex poisoned".into())
+        })?;
+        let runtime = self.ensure_runtime(&mut runtime_guard)?;
+        let request_id = runtime.next_request_id;
+        runtime.next_request_id += 1;
+        let environment = runtime_environment_snapshot();
+        let request = serde_json::to_string(&RuntimeRequest::SelectRenderGpu {
+            request_id,
+            gpus,
+            environment: &environment,
+        })
+        .map_err(|err| DecorationEvaluationError::SnapshotSerialization(err.to_string()))?;
+        runtime.write_request(&request)?;
+
+        let Some(response) = runtime.read_response::<RuntimeSelectRenderGpuResponse>()? else {
+            let status = runtime
+                .child
+                .try_wait()?
+                .and_then(|status| status.code())
+                .unwrap_or(-1);
+            let stderr = runtime
+                .stderr_log
+                .lock()
+                .map(|stderr| stderr.clone())
+                .unwrap_or_default();
+            *runtime_guard = None;
+            return Err(DecorationEvaluationError::RuntimeFailed { status, stderr });
+        };
+        if response.request_id != request_id || response.kind != "selectRenderGpu" {
+            *runtime_guard = None;
+            return Err(DecorationEvaluationError::RuntimeProtocol(format!(
+                "mismatched render gpu response: expected {request_id}/selectRenderGpu, got {}/{}",
+                response.request_id, response.kind
+            )));
+        }
+        if !response.ok {
+            // The config did not load; `onEnable` loads it again and reports why.
+            *runtime_guard = None;
+            return Err(DecorationEvaluationError::RuntimeProtocol(
+                response
+                    .error
+                    .unwrap_or_else(|| "runtime returned failure".into()),
+            ));
+        }
+        // The resolver threw: the config itself is fine and stays loaded.
+        if let Some(error) = response.error {
+            return Err(DecorationEvaluationError::RuntimeProtocol(error));
+        }
+        Ok(response
+            .gpu_id
+            .map_or(RenderGpuChoice::Auto, RenderGpuChoice::Gpu))
+    }
+
+    pub fn push_resume(&self, resume: ResumeSnapshot) {
+        if let Ok(mut pending) = self.pending_resume.lock() {
+            *pending = Some(resume);
+        }
+    }
+
+    pub fn set_keyboard_focus(&self, focus: KeyboardFocusSnapshot) {
+        // The event is the keyboard moving. The window it is meant for is
+        // `isFocused` in TypeScript, so a change of that alone is not sent.
+        let focus = KeyboardFocusSnapshot {
+            window_id: focus.window_id,
+            focused_window_id: None,
+        };
+        if let Ok(mut current) = self.keyboard_focus.lock() {
+            *current = Some(focus);
+        }
+    }
+
     /// Retire the current isolate and hand back an evaluator that shares this
     /// one's state.
     ///
@@ -977,6 +1127,13 @@ impl EmbeddedDecorationEvaluator {
     /// two threads and four fds — on every reload the pointer had armed.
     pub fn fresh_like(&self) -> Self {
         self.reset_runtime_for_reload();
+        // The reloaded config did not see the lid move: what it gets is where
+        // the lid is.
+        if let Ok(mut lid) = self.lid_switch.lock()
+            && let Some(lid) = lid.as_mut()
+        {
+            lid.initial = true;
+        }
         self.clone()
     }
 
@@ -1155,6 +1312,7 @@ impl EmbeddedDecorationEvaluator {
             event_config: response.event_config,
             process_config: response.process_config,
             process_actions: response.process_actions.unwrap_or_default(),
+            start_locked: response.start_locked,
             ..RuntimeConfigDelta::default()
         });
         Ok(DecorationHandlerInvocation {
@@ -1272,6 +1430,10 @@ impl EmbeddedDecorationEvaluator {
             host: self.host.clone(),
             last_sent_runtime_state_generation: 0,
             last_sent_keyboard_layout: None,
+            last_sent_lid_switch: None,
+            last_sent_power_state: None,
+            last_sent_gpu_state: None,
+            last_sent_keyboard_focus: None,
         })
     }
 
@@ -1386,7 +1548,11 @@ impl EmbeddedDecorationEvaluator {
     fn ensure_pointer_move_async_worker(&self) {
         // The worker is now process-lifetime, so this only ever flips once.
         // Reading first keeps the steady state off a cacheline the worker owns.
-        if self.pointer_move_async.worker_started.load(Ordering::Relaxed) {
+        if self
+            .pointer_move_async
+            .worker_started
+            .load(Ordering::Relaxed)
+        {
             return;
         }
         if self
@@ -1739,16 +1905,19 @@ impl EmbeddedDecorationEvaluator {
             process_actions: response.process_actions.unwrap_or_default(),
             ..RuntimeConfigDelta::default()
         };
-        Ok(Some((DecorationPointerMoveAsyncInvocation {
-            invoked: response.invoked.unwrap_or(false),
-            dirty: response.dirty.unwrap_or(false),
-            dirty_window_ids: response.dirty_window_ids.unwrap_or_default(),
-            dirty_managed_window_ids: response.dirty_managed_window_ids.unwrap_or_default(),
-            dirty_window_node_ids: response.dirty_window_node_ids.unwrap_or_default(),
-            dirty_layer_node_ids: response.dirty_layer_node_ids.unwrap_or_default(),
-            actions: response.actions.unwrap_or_default(),
-            next_poll_in_ms: response.next_poll_in_ms,
-        }, config)))
+        Ok(Some((
+            DecorationPointerMoveAsyncInvocation {
+                invoked: response.invoked.unwrap_or(false),
+                dirty: response.dirty.unwrap_or(false),
+                dirty_window_ids: response.dirty_window_ids.unwrap_or_default(),
+                dirty_managed_window_ids: response.dirty_managed_window_ids.unwrap_or_default(),
+                dirty_window_node_ids: response.dirty_window_node_ids.unwrap_or_default(),
+                dirty_layer_node_ids: response.dirty_layer_node_ids.unwrap_or_default(),
+                actions: response.actions.unwrap_or_default(),
+                next_poll_in_ms: response.next_poll_in_ms,
+            },
+            config,
+        )))
     }
 
     fn dispatch_gesture_swipe_async(
@@ -1835,16 +2004,19 @@ impl EmbeddedDecorationEvaluator {
             process_actions: response.process_actions.unwrap_or_default(),
             ..RuntimeConfigDelta::default()
         };
-        Ok(Some((DecorationGestureSwipeAsyncInvocation {
-            invoked: response.invoked.unwrap_or(false),
-            dirty: response.dirty.unwrap_or(false),
-            dirty_window_ids: response.dirty_window_ids.unwrap_or_default(),
-            dirty_managed_window_ids: response.dirty_managed_window_ids.unwrap_or_default(),
-            dirty_window_node_ids: response.dirty_window_node_ids.unwrap_or_default(),
-            dirty_layer_node_ids: response.dirty_layer_node_ids.unwrap_or_default(),
-            actions: response.actions.unwrap_or_default(),
-            next_poll_in_ms: response.next_poll_in_ms,
-        }, config)))
+        Ok(Some((
+            DecorationGestureSwipeAsyncInvocation {
+                invoked: response.invoked.unwrap_or(false),
+                dirty: response.dirty.unwrap_or(false),
+                dirty_window_ids: response.dirty_window_ids.unwrap_or_default(),
+                dirty_managed_window_ids: response.dirty_managed_window_ids.unwrap_or_default(),
+                dirty_window_node_ids: response.dirty_window_node_ids.unwrap_or_default(),
+                dirty_layer_node_ids: response.dirty_layer_node_ids.unwrap_or_default(),
+                actions: response.actions.unwrap_or_default(),
+                next_poll_in_ms: response.next_poll_in_ms,
+            },
+            config,
+        )))
     }
 }
 
@@ -1858,6 +2030,11 @@ impl Clone for EmbeddedDecorationEvaluator {
             display_state: Arc::clone(&self.display_state),
             input_state: Arc::clone(&self.input_state),
             keyboard_layout: Arc::clone(&self.keyboard_layout),
+            lid_switch: Arc::clone(&self.lid_switch),
+            power_state: Arc::clone(&self.power_state),
+            gpu_state: Arc::clone(&self.gpu_state),
+            pending_resume: Arc::clone(&self.pending_resume),
+            keyboard_focus: Arc::clone(&self.keyboard_focus),
             runtime_state_generation: Arc::clone(&self.runtime_state_generation),
             pointer_move_async: Arc::clone(&self.pointer_move_async),
             host: self.host.clone(),
@@ -2635,6 +2812,55 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
         })
     }
 
+    fn kde_default_decoration_mode(
+        &self,
+        client: &WindowDecorationClientSnapshot,
+    ) -> Result<Option<WindowDecorationModeSnapshot>, DecorationEvaluationError> {
+        let mut runtime_guard = self.runtime.lock().map_err(|_| {
+            DecorationEvaluationError::RuntimeProtocol("runtime mutex poisoned".into())
+        })?;
+        let runtime = self.ensure_runtime(&mut runtime_guard)?;
+        let request_id = runtime.next_request_id;
+        runtime.next_request_id += 1;
+        let request =
+            serde_json::to_string(&RuntimeRequest::KdeDecorationDefault { request_id, client })
+                .map_err(|err| DecorationEvaluationError::SnapshotSerialization(err.to_string()))?;
+        runtime.write_request(&request)?;
+
+        let Some(response) = runtime.read_response::<RuntimeWindowDecorationPolicyResponse>()?
+        else {
+            let status = runtime
+                .child
+                .try_wait()?
+                .and_then(|status| status.code())
+                .unwrap_or(-1);
+            let stderr = runtime
+                .stderr_log
+                .lock()
+                .map(|stderr| stderr.clone())
+                .unwrap_or_default();
+            *runtime_guard = None;
+            return Err(DecorationEvaluationError::RuntimeFailed { status, stderr });
+        };
+        if response.request_id != request_id || response.kind != "kdeDecorationDefault" {
+            *runtime_guard = None;
+            return Err(DecorationEvaluationError::RuntimeProtocol(format!(
+                "mismatched kde decoration default response: expected {request_id}/kdeDecorationDefault, got {}/{}",
+                response.request_id, response.kind
+            )));
+        }
+        if !response.ok {
+            *runtime_guard = None;
+            return Err(DecorationEvaluationError::RuntimeProtocol(
+                response
+                    .error
+                    .unwrap_or_else(|| "runtime returned failure".into()),
+            ));
+        }
+        // No decision: the config did not register a resolver.
+        Ok(response.decision.map(|decision| decision.mode))
+    }
+
     fn evaluate_cached_window(
         &self,
         window_id: &str,
@@ -2827,8 +3053,39 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
             .lock()
             .map(|layout| layout.clone())
             .unwrap_or_default();
+        let lid_switch = self.lid_switch.lock().map(|lid| *lid).unwrap_or_default();
+        let power_state = self
+            .power_state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_default();
+        let gpu_state = self
+            .gpu_state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_default();
+        let resume = self
+            .pending_resume
+            .lock()
+            .map(|mut pending| pending.take())
+            .unwrap_or_default();
         let layout_changed = runtime.last_sent_keyboard_layout != keyboard_layout;
-        if runtime.last_sent_runtime_state_generation == runtime_state_generation && !layout_changed
+        let lid_changed = runtime.last_sent_lid_switch != lid_switch;
+        let power_changed = runtime.last_sent_power_state != power_state;
+        let gpus_changed = runtime.last_sent_gpu_state != gpu_state;
+        let keyboard_focus = self
+            .keyboard_focus
+            .lock()
+            .map(|focus| focus.clone())
+            .unwrap_or_default();
+        let focus_changed = runtime.last_sent_keyboard_focus != keyboard_focus;
+        if runtime.last_sent_runtime_state_generation == runtime_state_generation
+            && !layout_changed
+            && !lid_changed
+            && !power_changed
+            && !gpus_changed
+            && !focus_changed
+            && resume.is_none()
         {
             runtime.write_scheduler_fast_request(
                 request_id,
@@ -2858,6 +3115,23 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
                 input_state,
                 keyboard_layout: if layout_changed {
                     keyboard_layout.clone()
+                } else {
+                    None
+                },
+                lid_switch: if lid_changed { lid_switch } else { None },
+                power_state: if power_changed {
+                    power_state.clone()
+                } else {
+                    None
+                },
+                gpus: if gpus_changed {
+                    gpu_state.clone()
+                } else {
+                    None
+                },
+                resume,
+                keyboard_focus: if focus_changed {
+                    keyboard_focus.clone()
                 } else {
                     None
                 },
@@ -2906,6 +3180,10 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
         }
 
         runtime.last_sent_keyboard_layout = keyboard_layout;
+        runtime.last_sent_lid_switch = lid_switch;
+        runtime.last_sent_power_state = power_state;
+        runtime.last_sent_gpu_state = gpu_state;
+        runtime.last_sent_keyboard_focus = keyboard_focus;
 
         if managed_rect_debug_enabled() {
             info!(
@@ -2928,6 +3206,7 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
             process_config: response.process_config,
             process_actions: response.process_actions.unwrap_or_default(),
             debug_config: response.debug_config,
+            ..RuntimeConfigDelta::default()
         });
         Ok(DecorationSchedulerTick {
             dirty: response.dirty.unwrap_or(false),
@@ -3216,6 +3495,7 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
             process_config: response.process_config,
             process_actions: response.process_actions.unwrap_or_default(),
             debug_config: response.debug_config,
+            ..RuntimeConfigDelta::default()
         });
         Ok(DecorationKeyBindingInvocation {
             invoked: response.invoked.unwrap_or(false),
@@ -3261,6 +3541,7 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
             workspace_id: &event.workspace_id,
             group_id: event.group_id.as_deref(),
             window_id: event.window_id.as_deref(),
+            create_name: event.create_name.as_deref(),
             now_ms,
             display_state: &display_state,
             input_state: &input_state,
@@ -4300,14 +4581,14 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
 mod tests {
     use super::*;
     use shojiwm_lib::ssd::{
-        EffectInput, EffectRegion, StaticDecorationEvaluator, WindowDecorationModeSnapshot,
-        evaluate_dynamic_decoration,
-    };
-    use shojiwm_lib::ssd::{
         BackdropBlur, CompiledEffect, DecorationNodeKind, EffectAlphaMode,
         EffectInvalidationPolicy, EffectOutsets, EffectStage, ShaderModule, ShaderStage,
         WindowEffectSlot, WindowSourceInclude,
         window_model::{WaylandWindowSnapshot, WindowPositionSnapshot},
+    };
+    use shojiwm_lib::ssd::{
+        EffectInput, EffectRegion, StaticDecorationEvaluator, WindowDecorationModeSnapshot,
+        evaluate_dynamic_decoration,
     };
     use std::{
         io::{BufRead, BufReader, Write},
@@ -4316,9 +4597,13 @@ mod tests {
 
     fn make_window(is_focused: bool) -> WaylandWindowSnapshot {
         WaylandWindowSnapshot {
+            pid: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
+            foreign_toplevel_id: None,
+            tag: None,
+            content_type: None,
             id: "1".into(),
             title: "Kitty".into(),
             app_id: Some("kitty".into()),
@@ -4406,8 +4691,13 @@ COMPOSITOR.window.composition = () => <Box />;
 
     #[test]
     fn embedded_runtime_output_overlay_rejects_blocking_callbacks_and_times_out_detached_capture() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-        let dir = root.join("target").join(format!("overlay-runtime-test-{}", std::process::id()));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let dir = root
+            .join("target")
+            .join(format!("overlay-runtime-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("config.tsx");
         std::fs::write(&config, r#"
@@ -4424,26 +4714,48 @@ COMPOSITOR.event.onPointerMoveAsync(async () => {
 });
 COMPOSITOR.onDisable(event => event.persist("errors", errors));
 "#).unwrap();
-        let evaluator = EmbeddedDecorationEvaluator::for_paths(root.join("tools/decoration-runtime.ts"), &config)
-            .with_working_dir(&root);
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            root.join("tools/decoration-runtime.ts"),
+            &config,
+        )
+        .with_working_dir(&root);
         evaluator.lifecycle_enable("initial", None).unwrap();
         let pointer = shojiwm_lib::ssd::PointerMoveEventSnapshot {
             position: shojiwm_lib::ssd::PointerMovePointSnapshot { x: 1.0, y: 2.0 },
             delta: shojiwm_lib::ssd::PointerMovePointSnapshot { x: 0.0, y: 0.0 },
             target: shojiwm_lib::ssd::PointerHitTargetSnapshot::None,
             output_name: Some("overlay-runtime-test".into()),
-            modifiers: shojiwm_lib::ssd::PointerModifierStateSnapshot { logo: false, alt: false, ctrl: false, shift: false },
+            modifiers: shojiwm_lib::ssd::PointerModifierStateSnapshot {
+                logo: false,
+                alt: false,
+                ctrl: false,
+                shift: false,
+            },
             timestamp: 1,
         };
-        assert!(evaluator.dispatch_pointer_move_async(&pointer, 1).unwrap().is_some());
+        assert!(
+            evaluator
+                .dispatch_pointer_move_async(&pointer, 1)
+                .unwrap()
+                .is_some()
+        );
         // No render loop: the native runtime must enforce the capture deadline itself.
         std::thread::sleep(Duration::from_millis(150));
         let saved = evaluator.lifecycle_disable("test").unwrap();
         let errors = saved["errors"].as_array().unwrap();
         assert_eq!(errors.len(), 3, "all failure paths must settle: {saved:?}");
-        assert!(errors[0].as_str().unwrap().contains("initialization"), "{saved:?}");
-        assert!(errors[1].as_str().unwrap().contains("detached task"), "{saved:?}");
-        assert!(errors[2].as_str().unwrap().contains("timed out"), "{saved:?}");
+        assert!(
+            errors[0].as_str().unwrap().contains("initialization"),
+            "{saved:?}"
+        );
+        assert!(
+            errors[1].as_str().unwrap().contains("detached task"),
+            "{saved:?}"
+        );
+        assert!(
+            errors[2].as_str().unwrap().contains("timed out"),
+            "{saved:?}"
+        );
         drop(evaluator);
     }
 
@@ -4703,6 +5015,7 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
         }));
 
         let layer = WaylandLayerSnapshot {
+            pid: None,
             id: "layer-1".into(),
             namespace: Some("test".into()),
             layer: shojiwm_lib::ssd::window_model::LayerKindSnapshot::Top,
@@ -4724,7 +5037,8 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             },
             exclusive_edge: Some(shojiwm_lib::ssd::window_model::LayerEdgeSnapshot::Top),
             margin: shojiwm_lib::ssd::window_model::LayerMarginSnapshot::default(),
-            keyboard_interactivity: shojiwm_lib::ssd::window_model::KeyboardInteractivitySnapshot::None,
+            keyboard_interactivity:
+                shojiwm_lib::ssd::window_model::KeyboardInteractivitySnapshot::None,
             desired_size: shojiwm_lib::ssd::window_model::LayerDesiredSizeSnapshot {
                 width: 800,
                 height: 32,
@@ -4993,7 +5307,11 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             shojiwm_lib::ssd::WindowActivateRequestSourceSnapshot::Api,
         );
         assert!(
-            has_action(&actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Minimize),
+            has_action(
+                &actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Minimize
+            ),
             "dock activation of the focused floating window should minimize it: {actions:?}"
         );
     }
@@ -5041,9 +5359,69 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             .actions;
 
         assert!(
-            !has_action(&actions, "0xb", shojiwm_lib::ssd::WaylandWindowAction::Minimize),
+            !has_action(
+                &actions,
+                "0xb",
+                shojiwm_lib::ssd::WaylandWindowAction::Minimize
+            ),
             "a dock focusing the window it just launched must not minimize it: {actions:?}"
         );
+    }
+
+    /// `window.focusOnRequest()` reaches the compositor as its own action,
+    /// not as `focus`.
+    #[test]
+    fn typescript_focus_on_request_is_its_own_action() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repository root should exist");
+        let test_dir = std::env::temp_dir().join(format!(
+            "shojiwm-focus-on-request-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&test_dir).expect("test directory should be created");
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { ClientWindow, COMPOSITOR } from "shoji_wm";
+COMPOSITOR.event.onOpen((window) => window.focusOnRequest());
+COMPOSITOR.window.composition = () => <ClientWindow />;
+"#,
+        )
+        .expect("test config should be written");
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator
+            .lifecycle_enable("initial", None)
+            .expect("initial lifecycle should succeed");
+
+        let actions = evaluator
+            .evaluate_window(&make_named_window("0xa", "kitty", false, false), 0)
+            .expect("window should evaluate")
+            .actions;
+        assert!(
+            has_action(
+                &actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::FocusOnRequest
+            ),
+            "{actions:?}"
+        );
+        assert!(
+            !has_action(
+                &actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
+            "{actions:?}"
+        );
+        drop(evaluator);
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 
     #[test]
@@ -5053,11 +5431,19 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             shojiwm_lib::ssd::WindowActivateRequestSourceSnapshot::Api,
         );
         assert!(
-            !has_action(&actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Minimize),
+            !has_action(
+                &actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Minimize
+            ),
             "activating an unfocused window must not minimize it: {actions:?}"
         );
         assert!(
-            has_action(&actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Focus),
+            has_action(
+                &actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
             "activating an unfocused window should focus it: {actions:?}"
         );
     }
@@ -5093,7 +5479,11 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             .window_activate_request(&focused, &event, 200)
             .expect("first activate should evaluate");
         assert!(
-            has_action(&first.actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Minimize),
+            has_action(
+                &first.actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Minimize
+            ),
             "first activation should toggle the focused window into minimize: {:?}",
             first.actions
         );
@@ -5119,12 +5509,20 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             .window_activate_request(&focused, &event, 300)
             .expect("second activate should evaluate");
         assert!(
-            !has_action(&second.actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Minimize),
+            !has_action(
+                &second.actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Minimize
+            ),
             "re-activating the minimized window must not re-minimize it: {:?}",
             second.actions
         );
         assert!(
-            has_action(&second.actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Focus),
+            has_action(
+                &second.actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
             "re-activating the minimized window should restore and focus it: {:?}",
             second.actions
         );
@@ -5295,10 +5693,7 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
                     bottom: false,
                 },
                 start_pointer: WindowResizePointSnapshot { x: 800.0, y: 300.0 },
-                current_pointer: WindowResizePointSnapshot {
-                    x: width,
-                    y: 300.0,
-                },
+                current_pointer: WindowResizePointSnapshot { x: width, y: 300.0 },
                 delta: WindowResizePointSnapshot {
                     x: width - 800.0,
                     y: 0.0,
@@ -5324,12 +5719,20 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             "tile-focus-right-quick should be a known binding"
         );
         assert!(
-            !has_action(&first.actions, "0xc", shojiwm_lib::ssd::WaylandWindowAction::Focus),
+            !has_action(
+                &first.actions,
+                "0xc",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
             "an overflowing tile must be panned into view, not skipped: {:?}",
             first.actions
         );
         assert!(
-            has_action(&first.actions, "0xb", shojiwm_lib::ssd::WaylandWindowAction::Focus),
+            has_action(
+                &first.actions,
+                "0xb",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
             "the overflowing tile should keep focus while panning: {:?}",
             first.actions
         );
@@ -5340,7 +5743,11 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             .invoke_key_binding("tile-focus-right-quick", now + 100)
             .expect("second focus-right should evaluate");
         assert!(
-            has_action(&second.actions, "0xc", shojiwm_lib::ssd::WaylandWindowAction::Focus),
+            has_action(
+                &second.actions,
+                "0xc",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
             "a fully-visible tile should advance focus to the neighbor: {:?}",
             second.actions
         );
@@ -5390,7 +5797,11 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             .invoke_key_binding("tile-focus-left-quick", now)
             .expect("first focus-left should evaluate");
         assert!(
-            has_action(&first.actions, "0xb", shojiwm_lib::ssd::WaylandWindowAction::Focus),
+            has_action(
+                &first.actions,
+                "0xb",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
             "a fully-visible maximized tile must advance on the first press: {:?}",
             first.actions
         );
@@ -5399,7 +5810,11 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             .invoke_key_binding("tile-focus-left-quick", now + 100)
             .expect("second focus-left should evaluate");
         assert!(
-            has_action(&second.actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Focus),
+            has_action(
+                &second.actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Focus
+            ),
             "every subsequent press must advance one tile as well: {:?}",
             second.actions
         );
@@ -5462,25 +5877,23 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             now += 100;
         }
 
-        let swipe = |phase: GestureSwipePhaseSnapshot,
-                     delta_x: f64,
-                     velocity_x: f64,
-                     timestamp: u64| {
-            GestureSwipeEventSnapshot {
-                phase,
-                fingers: 3,
-                position: None,
-                delta_x,
-                delta_y: 0.0,
-                total_x: delta_x,
-                total_y: 0.0,
-                velocity_x,
-                velocity_y: 0.0,
-                output_name: Some("TEST-1".into()),
-                device: None,
-                timestamp,
-            }
-        };
+        let swipe =
+            |phase: GestureSwipePhaseSnapshot, delta_x: f64, velocity_x: f64, timestamp: u64| {
+                GestureSwipeEventSnapshot {
+                    phase,
+                    fingers: 3,
+                    position: None,
+                    delta_x,
+                    delta_y: 0.0,
+                    total_x: delta_x,
+                    total_y: 0.0,
+                    velocity_x,
+                    velocity_y: 0.0,
+                    output_name: Some("TEST-1".into()),
+                    device: None,
+                    timestamp,
+                }
+            };
         // The repo config maps scroll delta as -delta_x * 1.5 and compares
         // -velocity_x * 1.5 against the 300 px/s snap threshold.
         const SLOW_STEP: f64 = 30.0; // delta_x 20 at 150 px/s: catchable
@@ -5566,7 +5979,10 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
         // Lift while caught: no kinetic glide, the catch holds.
         now += 10;
         evaluator
-            .gesture_swipe(&swipe(GestureSwipePhaseSnapshot::End, 0.0, -100.0, now), now)
+            .gesture_swipe(
+                &swipe(GestureSwipePhaseSnapshot::End, 0.0, -100.0, now),
+                now,
+            )
             .expect("end should evaluate");
         assert_eq!(
             rect_x("0xc", now + 1),
@@ -5597,6 +6013,125 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
                 - (c_flush_right + fast_updates as f64 * FAST_STEP),
             "a fast scroll must pass through the snap position without catching"
         );
+    }
+
+    /// Scrolling a tiled strip by swipe moves its tiles through their
+    /// ManagedWindow rects alone: every step reports them managed-only, so the
+    /// compositor takes the managed-window path instead of re-evaluating each
+    /// tile's whole tree.
+    #[test]
+    fn tiled_scroll_swipe_reports_tiles_managed_only() {
+        use shojiwm_lib::ssd::window_model::{
+            GestureSwipeEventSnapshot, GestureSwipePhaseSnapshot,
+        };
+
+        let evaluator = real_config_evaluator();
+        let mut display_state = std::collections::BTreeMap::new();
+        display_state.insert("TEST-1".to_string(), test_output_snapshot("TEST-1"));
+        evaluator.set_display_state(display_state);
+        evaluator
+            .lifecycle_enable("reload", Some(&tiled_workspace_persisted_state()))
+            .expect("tiled lifecycle should succeed");
+        // Enough tiles to scroll; the last one opened has focus and the strip
+        // ends scrolled to it.
+        let ids = ["0xa", "0xb", "0xc", "0xd", "0xe", "0xf"];
+        let mut now = 0;
+        let mut previous: Option<&str> = None;
+        for id in ids {
+            let window = make_named_window(id, "kitty", false, false);
+            evaluator
+                .evaluate_window_preview(&window, now)
+                .expect("preview should evaluate");
+            if let Some(previous) = previous {
+                let unfocused = make_named_window(previous, "kitty", false, false);
+                evaluator
+                    .evaluate_window(&unfocused, now + 25)
+                    .expect("defocus evaluation should succeed");
+            }
+            let focused = make_named_window(id, "kitty", true, false);
+            evaluator
+                .evaluate_window(&focused, now + 50)
+                .expect("evaluation should succeed");
+            previous = Some(id);
+            now += 100;
+        }
+        // Past the open animations.
+        now += 2000;
+        for id in ids {
+            evaluator
+                .evaluate_cached_window(id, None, now, true)
+                .expect("cached evaluation should succeed");
+        }
+
+        let mut total_x = 0.0;
+        let mut swipe = |phase: GestureSwipePhaseSnapshot, delta_x: f64, timestamp: u64| {
+            total_x += delta_x;
+            GestureSwipeEventSnapshot {
+                phase,
+                fingers: 3,
+                position: None,
+                delta_x,
+                delta_y: 0.0,
+                total_x,
+                total_y: 0.0,
+                velocity_x: delta_x * 100.0,
+                velocity_y: 0.0,
+                output_name: Some("TEST-1".into()),
+                device: None,
+                timestamp,
+            }
+        };
+        now += 10;
+        evaluator
+            .gesture_swipe(&swipe(GestureSwipePhaseSnapshot::Begin, 0.0, now), now)
+            .expect("begin should evaluate");
+        // Scroll back towards the first tile, past the axis lock.
+        let mut previous_x = None;
+        for step in 0..6 {
+            now += 8;
+            let invocation = evaluator
+                .gesture_swipe(&swipe(GestureSwipePhaseSnapshot::Update, 15.0, now), now)
+                .expect("update should evaluate");
+            if step < 2 {
+                continue;
+            }
+            let mut dirty = invocation.dirty_window_ids.clone();
+            dirty.sort();
+            assert_eq!(dirty, ids, "step {step}: every tile moves");
+            let mut managed = invocation.dirty_managed_window_ids.clone();
+            managed.sort();
+            assert_eq!(
+                managed, ids,
+                "step {step}: the tiles only move, so none needs a full re-evaluation"
+            );
+            assert!(
+                invocation.dirty_window_node_ids.is_empty(),
+                "step {step}: no node changes: {:?}",
+                invocation.dirty_window_node_ids
+            );
+            // What the compositor then asks for: the managed window alone, at
+            // its new place.
+            for id in ids {
+                let result = evaluator
+                    .evaluate_cached_window(id, None, now, false)
+                    .expect("cached evaluation should succeed");
+                assert!(result.managed_window_only, "step {step}: {id} managed only");
+                if id == "0xa" {
+                    let x = result
+                        .managed_window
+                        .rect
+                        .expect("tiled window should have a managed rect")
+                        .x;
+                    if let Some(previous_x) = previous_x {
+                        assert!(
+                            x > previous_x,
+                            "step {step}: the strip scrolls: {previous_x} -> {x}"
+                        );
+                    }
+                    previous_x = Some(x);
+                }
+            }
+        }
     }
 
     /// Frame-driven kinetic scrolling: ticks stamped with fractional frame
@@ -5640,7 +6175,11 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
         }
 
         let swipe = |phase: GestureSwipePhaseSnapshot, velocity_x: f64, timestamp: u64| {
-            let delta_x = if phase == GestureSwipePhaseSnapshot::Update { 15.0 } else { 0.0 };
+            let delta_x = if phase == GestureSwipePhaseSnapshot::Update {
+                15.0
+            } else {
+                0.0
+            };
             GestureSwipeEventSnapshot {
                 phase,
                 fingers: 3,
@@ -5663,14 +6202,20 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
         for _ in 0..4 {
             now += 10;
             evaluator
-                .gesture_swipe(&swipe(GestureSwipePhaseSnapshot::Update, RELEASE_VELOCITY, now), now)
+                .gesture_swipe(
+                    &swipe(GestureSwipePhaseSnapshot::Update, RELEASE_VELOCITY, now),
+                    now,
+                )
                 .expect("update should evaluate");
         }
         now += 10;
         evaluator
             // The persisted workspace starts scrolled to its end, so the glide
             // runs back toward the start: the tiles move right.
-            .gesture_swipe(&swipe(GestureSwipePhaseSnapshot::End, RELEASE_VELOCITY, now), now)
+            .gesture_swipe(
+                &swipe(GestureSwipePhaseSnapshot::End, RELEASE_VELOCITY, now),
+                now,
+            )
             .expect("end should evaluate");
 
         // The test output runs at 60 Hz: one frame is 16.67 ms, which no whole
@@ -5697,8 +6242,7 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
                 .scheduler_tick(frame_time, None, &[])
                 .expect("scheduler tick should evaluate");
             let x = rect_x(frame_time.floor() as u64);
-            let velocity =
-                RELEASE_VELOCITY * (-(frame as f64) * frame_ms / time_constant_ms).exp();
+            let velocity = RELEASE_VELOCITY * (-(frame as f64) * frame_ms / time_constant_ms).exp();
             let expected_step = velocity * frame_ms / 1000.0;
             let step = x - last_x;
             assert!(
@@ -5748,25 +6292,23 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             now += 100;
         }
 
-        let swipe = |phase: GestureSwipePhaseSnapshot,
-                     delta_x: f64,
-                     velocity_x: f64,
-                     timestamp: u64| {
-            GestureSwipeEventSnapshot {
-                phase,
-                fingers: 3,
-                position: None,
-                delta_x,
-                delta_y: 0.0,
-                total_x: delta_x,
-                total_y: 0.0,
-                velocity_x,
-                velocity_y: 0.0,
-                output_name: Some("TEST-1".into()),
-                device: None,
-                timestamp,
-            }
-        };
+        let swipe =
+            |phase: GestureSwipePhaseSnapshot, delta_x: f64, velocity_x: f64, timestamp: u64| {
+                GestureSwipeEventSnapshot {
+                    phase,
+                    fingers: 3,
+                    position: None,
+                    delta_x,
+                    delta_y: 0.0,
+                    total_x: delta_x,
+                    total_y: 0.0,
+                    velocity_x,
+                    velocity_y: 0.0,
+                    output_name: Some("TEST-1".into()),
+                    device: None,
+                    timestamp,
+                }
+            };
 
         // Drag to scroll ~516 and release at 150 px/s so the settle engages
         // at the release position. There the screen center (~1462) is
@@ -5786,10 +6328,7 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
         }
         now += 10;
         evaluator
-            .gesture_swipe(
-                &swipe(GestureSwipePhaseSnapshot::End, 0.0, 150.0, now),
-                now,
-            )
+            .gesture_swipe(&swipe(GestureSwipePhaseSnapshot::End, 0.0, 150.0, now), now)
             .expect("end should evaluate");
 
         for _ in 0..250 {
@@ -5853,25 +6392,23 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             now += 100;
         }
 
-        let swipe = |phase: GestureSwipePhaseSnapshot,
-                     delta_x: f64,
-                     velocity_x: f64,
-                     timestamp: u64| {
-            GestureSwipeEventSnapshot {
-                phase,
-                fingers: 3,
-                position: None,
-                delta_x,
-                delta_y: 0.0,
-                total_x: delta_x,
-                total_y: 0.0,
-                velocity_x,
-                velocity_y: 0.0,
-                output_name: Some("TEST-1".into()),
-                device: None,
-                timestamp,
-            }
-        };
+        let swipe =
+            |phase: GestureSwipePhaseSnapshot, delta_x: f64, velocity_x: f64, timestamp: u64| {
+                GestureSwipeEventSnapshot {
+                    phase,
+                    fingers: 3,
+                    position: None,
+                    delta_x,
+                    delta_y: 0.0,
+                    total_x: delta_x,
+                    total_y: 0.0,
+                    velocity_x,
+                    velocity_y: 0.0,
+                    output_name: Some("TEST-1".into()),
+                    device: None,
+                    timestamp,
+                }
+            };
 
         // Opening 0xb scrolled it fully into view at the right end (scroll
         // 824, flush at the viewport right edge); the maximized 0xa pokes off
@@ -5960,25 +6497,23 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             now += 100;
         }
 
-        let swipe = |phase: GestureSwipePhaseSnapshot,
-                     delta_x: f64,
-                     velocity_x: f64,
-                     timestamp: u64| {
-            GestureSwipeEventSnapshot {
-                phase,
-                fingers: 3,
-                position: None,
-                delta_x,
-                delta_y: 0.0,
-                total_x: delta_x,
-                total_y: 0.0,
-                velocity_x,
-                velocity_y: 0.0,
-                output_name: Some("TEST-1".into()),
-                device: None,
-                timestamp,
-            }
-        };
+        let swipe =
+            |phase: GestureSwipePhaseSnapshot, delta_x: f64, velocity_x: f64, timestamp: u64| {
+                GestureSwipeEventSnapshot {
+                    phase,
+                    fingers: 3,
+                    position: None,
+                    delta_x,
+                    delta_y: 0.0,
+                    total_x: delta_x,
+                    total_y: 0.0,
+                    velocity_x,
+                    velocity_y: 0.0,
+                    output_name: Some("TEST-1".into()),
+                    device: None,
+                    timestamp,
+                }
+            };
 
         // Three maximized tiles, 1904px wide with centers 1916px apart:
         // 0xb spans [1916, 3820] and is centered at scroll offset 1920.
@@ -6081,25 +6616,23 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             now += 100;
         }
 
-        let swipe = |phase: GestureSwipePhaseSnapshot,
-                     delta_x: f64,
-                     velocity_x: f64,
-                     timestamp: u64| {
-            GestureSwipeEventSnapshot {
-                phase,
-                fingers: 3,
-                position: None,
-                delta_x,
-                delta_y: 0.0,
-                total_x: delta_x,
-                total_y: 0.0,
-                velocity_x,
-                velocity_y: 0.0,
-                output_name: Some("TEST-1".into()),
-                device: None,
-                timestamp,
-            }
-        };
+        let swipe =
+            |phase: GestureSwipePhaseSnapshot, delta_x: f64, velocity_x: f64, timestamp: u64| {
+                GestureSwipeEventSnapshot {
+                    phase,
+                    fingers: 3,
+                    position: None,
+                    delta_x,
+                    delta_y: 0.0,
+                    total_x: delta_x,
+                    total_y: 0.0,
+                    velocity_x,
+                    velocity_y: 0.0,
+                    output_name: Some("TEST-1".into()),
+                    device: None,
+                    timestamp,
+                }
+            };
 
         // Drag to scroll ~996 and release at 150 px/s — below any realistic
         // snap threshold, so the settle engages right at the release
@@ -6120,10 +6653,7 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
         }
         now += 10;
         evaluator
-            .gesture_swipe(
-                &swipe(GestureSwipePhaseSnapshot::End, 0.0, 150.0, now),
-                now,
-            )
+            .gesture_swipe(&swipe(GestureSwipePhaseSnapshot::End, 0.0, 150.0, now), now)
             .expect("end should evaluate");
 
         for _ in 0..250 {
@@ -6156,7 +6686,11 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
             shojiwm_lib::ssd::WindowActivateRequestSourceSnapshot::XdgActivation,
         );
         assert!(
-            !has_action(&actions, "0xa", shojiwm_lib::ssd::WaylandWindowAction::Minimize),
+            !has_action(
+                &actions,
+                "0xa",
+                shojiwm_lib::ssd::WaylandWindowAction::Minimize
+            ),
             "xdg-activation must never trigger the minimize toggle: {actions:?}"
         );
     }
@@ -6222,7 +6756,13 @@ COMPOSITOR.key.bind("first", "Super+T", () => {{}});
         let binding_ids = |update: &Option<RuntimeKeyBindingConfigUpdate>| -> Vec<String> {
             update
                 .as_ref()
-                .map(|update| update.entries.iter().map(|entry| entry.id.clone()).collect())
+                .map(|update| {
+                    update
+                        .entries
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect()
+                })
                 .unwrap_or_default()
         };
 
@@ -6293,7 +6833,13 @@ COMPOSITOR.window.composition = () => <Label text="x" />;
         let binding_ids = |update: &Option<RuntimeKeyBindingConfigUpdate>| -> Vec<String> {
             update
                 .as_ref()
-                .map(|update| update.entries.iter().map(|entry| entry.id.clone()).collect())
+                .map(|update| {
+                    update
+                        .entries
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect()
+                })
                 .unwrap_or_default()
         };
 
@@ -6451,17 +6997,204 @@ COMPOSITOR.window.composition = () => <Label text={restored} />;
     }
 
     #[test]
+    fn embedded_runtime_resolves_kde_default_mode_and_workspace_creation() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-kde-default-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="kde default test" />;
+COMPOSITOR.window.decoration.kdeDefaultMode((client) =>
+  client.executable?.endsWith("/thunar") && client.command[1] === "--ssd" ? "server" : "client",
+);
+COMPOSITOR.workspace.configure(() => ({ groups: [] }));
+COMPOSITOR.workspace.event.onCreate((event) => {
+  if (event.groupId !== "eDP-1" || event.name !== "5") {
+    throw new Error(`unexpected create request ${JSON.stringify(event)}`);
+  }
+});
+"#,
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+
+        let client = |executable: &str, command: &[&str]| WindowDecorationClientSnapshot {
+            pid: Some(42),
+            executable: Some(executable.into()),
+            command: command
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect(),
+        };
+        assert_eq!(
+            evaluator
+                .kde_default_decoration_mode(&client("/usr/bin/thunar", &["thunar", "--ssd"]))
+                .unwrap(),
+            Some(WindowDecorationModeSnapshot::Server),
+        );
+        assert_eq!(
+            evaluator
+                .kde_default_decoration_mode(&client("/usr/lib/firefox/firefox", &["firefox"]))
+                .unwrap(),
+            Some(WindowDecorationModeSnapshot::Client),
+        );
+
+        let create = RuntimeWorkspaceActivateRequestSnapshot {
+            workspace_id: String::new(),
+            group_id: Some("eDP-1".into()),
+            window_id: None,
+            create_name: Some("5".into()),
+        };
+        assert!(evaluator.workspace_activate(&create, 0).unwrap().invoked);
+        std::fs::remove_dir_all(test_dir).ok();
+    }
+
+    #[test]
+    fn embedded_runtime_requests_start_locked_before_processes() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-start-locked-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="start locked test" />;
+COMPOSITOR.session.startLocked = true;
+COMPOSITOR.process.once("locker", { command: ["true"] });
+"#,
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+
+        let messages: Vec<_> = std::iter::from_fn(|| evaluator.host.pop()).collect();
+        let start_locked = messages
+            .iter()
+            .position(|message| matches!(message, HostMessage::StartLocked))
+            .expect("startLocked was not sent");
+        let process_config = messages
+            .iter()
+            .position(|message| matches!(message, HostMessage::Process(_)))
+            .expect("process.once was not sent");
+        assert!(start_locked < process_config);
+        std::fs::remove_dir_all(test_dir).ok();
+    }
+
+    #[test]
+    fn embedded_runtime_sends_the_clear_color_while_the_config_loads() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-clear-color-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r##"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="clear color test" />;
+COMPOSITOR.output.setClearColor("#ff000080");
+"##,
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+
+        let color = std::iter::from_fn(|| evaluator.host.pop())
+            .find_map(|message| match message {
+                HostMessage::ClearColor(color) => Some(color),
+                _ => None,
+            })
+            .expect("setClearColor was not sent");
+        let alpha = (128.0_f64 / 255.0) as f32;
+        assert_eq!(color, [alpha, 0.0, 0.0, alpha]);
+        std::fs::remove_dir_all(test_dir).ok();
+    }
+
+    #[test]
+    fn embedded_runtime_sends_confine_pointer_on_fresh_and_cached_evaluations() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir = std::env::temp_dir().join(format!(
+            "shojiwm-confine-pointer-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, ClientWindow, ManagedWindow } from "shoji_wm";
+COMPOSITOR.window.composition = (window) => (
+  <ManagedWindow confinePointer={window.appId.value === "game"}>
+    <ClientWindow />
+  </ManagedWindow>
+);
+"#,
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+
+        let game = make_named_window("0xa", "game", true, false);
+        for now in [100, 200] {
+            let result = evaluator.evaluate_window(&game, now).unwrap();
+            assert!(result.managed_window.confine_pointer, "evaluation at {now}");
+        }
+        let editor = make_named_window("0xb", "editor", true, false);
+        let result = evaluator.evaluate_window(&editor, 300).unwrap();
+        assert!(!result.managed_window.confine_pointer);
+        std::fs::remove_dir_all(test_dir).ok();
+    }
+
+    #[test]
     fn embedded_runtime_reports_keyboard_layout_changes_and_reload() {
         let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
             .unwrap();
         let test_dir = std::env::temp_dir().join(format!(
-            "shojiwm-keyboard-layout-test-{}", std::process::id()
+            "shojiwm-keyboard-layout-test-{}",
+            std::process::id()
         ));
         std::fs::create_dir_all(&test_dir).unwrap();
         let config_path = test_dir.join("config.tsx");
-        std::fs::write(&config_path, r#"
+        std::fs::write(
+            &config_path,
+            r#"
 import { COMPOSITOR, Label } from "shoji_wm";
 COMPOSITOR.window.composition = () => <Label text="layout test" />;
 const layouts = [];
@@ -6473,47 +7206,485 @@ COMPOSITOR.event.onEnable(() => {
   unsubscribe();
 });
 COMPOSITOR.event.onDisable((event) => event.persist("layouts", layouts));
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         let evaluator = EmbeddedDecorationEvaluator::for_paths(
-            repository_root.join("tools/decoration-runtime.ts"), &config_path,
-        ).with_working_dir(&repository_root);
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
         evaluator.lifecycle_enable("initial", None).unwrap();
         for (index, name) in [(0, "English (US)"), (1, "Russian"), (1, "German")] {
             assert!(evaluator.set_keyboard_layout(KeyboardLayoutSnapshot {
-                index, name: name.into(),
+                index,
+                name: name.into(),
             }));
             // Other runtime traffic must not consume the pending layout update.
             evaluator.evaluate_window(&make_window(false), 0).unwrap();
             evaluator.scheduler_tick(1.0, None, &[]).unwrap();
             assert!(!evaluator.set_keyboard_layout(KeyboardLayoutSnapshot {
-                index, name: name.into(),
+                index,
+                name: name.into(),
             }));
             evaluator.scheduler_tick(2.0, None, &[]).unwrap();
             // A full state payload must not re-emit an unchanged layout either.
-            evaluator.runtime_state_generation.fetch_add(1, Ordering::Release);
+            evaluator
+                .runtime_state_generation
+                .fetch_add(1, Ordering::Release);
             evaluator.scheduler_tick(3.0, None, &[]).unwrap();
         }
         evaluator.set_keyboard_layout(KeyboardLayoutSnapshot {
-            index: 0, name: "English (US)".into(),
+            index: 0,
+            name: "English (US)".into(),
         });
         evaluator.set_keyboard_layout(KeyboardLayoutSnapshot {
-            index: 1, name: "German".into(),
+            index: 1,
+            name: "German".into(),
         });
         evaluator.scheduler_tick(4.0, None, &[]).unwrap();
         let state = evaluator.lifecycle_disable("reload").unwrap();
-        assert_eq!(state["layouts"], serde_json::json!([
-            { "index": 0, "name": "English (US)" },
-            { "index": 1, "name": "Russian" },
-            { "index": 1, "name": "German" },
-        ]));
+        assert_eq!(
+            state["layouts"],
+            serde_json::json!([
+                { "index": 0, "name": "English (US)" },
+                { "index": 1, "name": "Russian" },
+                { "index": 1, "name": "German" },
+            ])
+        );
         let reloaded = evaluator.fresh_like();
         reloaded.lifecycle_enable("reload", None).unwrap();
         reloaded.scheduler_tick(5.0, None, &[]).unwrap();
         reloaded.scheduler_tick(6.0, None, &[]).unwrap();
         let state = reloaded.lifecycle_disable("shutdown").unwrap();
-        assert_eq!(state["layouts"], serde_json::json!([
-            { "index": 1, "name": "German" },
-        ]));
+        assert_eq!(
+            state["layouts"],
+            serde_json::json!([
+                { "index": 1, "name": "German" },
+            ])
+        );
+        drop(reloaded);
+        drop(evaluator);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    fn test_gpu(id: &str, card: &str, driver: &str, vendor_id: u32, device_id: u32) -> GpuSnapshot {
+        GpuSnapshot {
+            id: id.into(),
+            dynamic_card_id: card.into(),
+            render_node: Some(format!("/dev/dri/renderD12{}", &card[4..])),
+            vendor: shojiwm_lib::gpu::GpuVendor::Other,
+            vendor_id,
+            device_id,
+            driver: Some(driver.into()),
+            name: None,
+            boot_vga: driver == "i915",
+            removable: false,
+            outputs: vec!["eDP-1".into()],
+            is_render: driver == "i915",
+            in_use: true,
+        }
+    }
+
+    fn gpu_test_evaluator(test: &str, config: &str) -> (EmbeddedDecorationEvaluator, PathBuf) {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-gpu-{test}-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(&config_path, config).unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        (evaluator, test_dir)
+    }
+
+    #[test]
+    fn embedded_runtime_selects_the_render_gpu_and_reports_gpus() {
+        let (evaluator, test_dir) = gpu_test_evaluator(
+            "select",
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="gpu test" />;
+const g = globalThis as { loads?: number };
+g.loads = (g.loads ?? 0) + 1;
+COMPOSITOR.gpu.selectRender((gpus) => gpus.find((gpu) => gpu.driver === "amdgpu"));
+const seen: string[][] = [];
+let render: string | undefined;
+let env: Record<string, string> = {};
+COMPOSITOR.event.onEnable(() => {
+  COMPOSITOR.gpu.onChange((gpus) => {
+    seen.push(gpus.map((gpu) => gpu.dynamicCardId));
+    render = COMPOSITOR.gpu.render?.id;
+    const dgpu = COMPOSITOR.gpu.get("pci-0000:03:00.0");
+    if (dgpu) env = COMPOSITOR.gpu.offloadEnv(dgpu);
+  });
+});
+COMPOSITOR.event.onDisable((event) => {
+  event.persist("loads", g.loads);
+  event.persist("seen", seen);
+  event.persist("render", render);
+  event.persist("env", env);
+});
+"#,
+        );
+        let gpus = vec![
+            test_gpu("pci-0000:00:02.0", "card1", "i915", 0x8086, 0x46a6),
+            test_gpu("pci-0000:03:00.0", "card0", "amdgpu", 0x1002, 0x747e),
+        ];
+        // Asked before enable, which loads the config only once.
+        assert_eq!(
+            evaluator.select_render_gpu(&gpus).unwrap(),
+            RenderGpuChoice::Gpu("pci-0000:03:00.0".into())
+        );
+        evaluator.lifecycle_enable("initial", None).unwrap();
+        evaluator.scheduler_tick(1.0, None, &[]).unwrap();
+        evaluator.set_gpu_state(gpus.clone());
+        evaluator.scheduler_tick(2.0, None, &[]).unwrap();
+        // Unchanged GPUs are not reported again.
+        evaluator.scheduler_tick(3.0, None, &[]).unwrap();
+        let state = evaluator.lifecycle_disable("reload").unwrap();
+        assert_eq!(state["loads"], serde_json::json!(1));
+        assert_eq!(state["seen"], serde_json::json!([["card1", "card0"]]));
+        assert_eq!(state["render"], serde_json::json!("pci-0000:00:02.0"));
+        assert_eq!(
+            state["env"],
+            serde_json::json!({ "DRI_PRIME": "pci-0000_03_00_0", "MESA_VK_DEVICE_SELECT": "1002:747e" })
+        );
+
+        // A reloaded config is told the GPUs again.
+        let reloaded = evaluator.fresh_like();
+        reloaded.lifecycle_enable("reload", None).unwrap();
+        reloaded.scheduler_tick(4.0, None, &[]).unwrap();
+        let state = reloaded.lifecycle_disable("shutdown").unwrap();
+        assert_eq!(state["seen"], serde_json::json!([["card1", "card0"]]));
+        drop(reloaded);
+        drop(evaluator);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn embedded_runtime_render_gpu_choice_falls_back_without_breaking_the_config() {
+        let (evaluator, test_dir) = gpu_test_evaluator(
+            "throw",
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="gpu test" />;
+const g = globalThis as { loads?: number };
+g.loads = (g.loads ?? 0) + 1;
+COMPOSITOR.gpu.selectRender(() => {
+  throw new Error("no GPU for you");
+});
+COMPOSITOR.event.onDisable((event) => event.persist("loads", g.loads));
+"#,
+        );
+        let gpus = vec![test_gpu(
+            "pci-0000:00:02.0",
+            "card1",
+            "i915",
+            0x8086,
+            0x46a6,
+        )];
+        let error = evaluator.select_render_gpu(&gpus).unwrap_err();
+        assert!(error.to_string().contains("no GPU for you"), "{error}");
+        // The config stays loaded: enable does not load it a second time.
+        evaluator.lifecycle_enable("initial", None).unwrap();
+        let state = evaluator.lifecycle_disable("shutdown").unwrap();
+        assert_eq!(state["loads"], serde_json::json!(1));
+        drop(evaluator);
+        std::fs::remove_dir_all(test_dir).unwrap();
+
+        // No resolver: ShojiWM's own pick.
+        let (evaluator, test_dir) = gpu_test_evaluator(
+            "auto",
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="gpu test" />;
+"#,
+        );
+        assert_eq!(
+            evaluator.select_render_gpu(&gpus).unwrap(),
+            RenderGpuChoice::Auto
+        );
+        drop(evaluator);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn embedded_runtime_reports_lid_switch_and_reload() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-lid-switch-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="lid test" />;
+const lids = [];
+COMPOSITOR.event.onEnable(() => {
+  COMPOSITOR.event.onLidSwitch((event) => lids.push([event.closed, event.initial]));
+});
+COMPOSITOR.event.onDisable((event) => event.persist("lids", lids));
+"#,
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+        // No lid has reported yet.
+        evaluator.scheduler_tick(1.0, None, &[]).unwrap();
+        for (tick, closed) in [(2.0, true), (3.0, true), (4.0, false)] {
+            evaluator.set_lid_switch(LidSwitchSnapshot {
+                closed,
+                initial: false,
+            });
+            evaluator.scheduler_tick(tick, None, &[]).unwrap();
+        }
+        let state = evaluator.lifecycle_disable("reload").unwrap();
+        assert_eq!(
+            state["lids"],
+            serde_json::json!([[true, false], [false, false]])
+        );
+        evaluator.set_lid_switch(LidSwitchSnapshot {
+            closed: true,
+            initial: false,
+        });
+        let reloaded = evaluator.fresh_like();
+        reloaded.lifecycle_enable("reload", None).unwrap();
+        reloaded.scheduler_tick(5.0, None, &[]).unwrap();
+        reloaded.scheduler_tick(6.0, None, &[]).unwrap();
+        let state = reloaded.lifecycle_disable("shutdown").unwrap();
+        // The reloaded config did not see the lid close.
+        assert_eq!(state["lids"], serde_json::json!([[true, true]]));
+        drop(reloaded);
+        drop(evaluator);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn embedded_runtime_reports_power_state_and_resume() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-power-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="power test" />;
+const seen = [];
+COMPOSITOR.power.onStateChange((state) => seen.push(["state", state]));
+COMPOSITOR.power.onResume((event) => seen.push(["resume", event]));
+COMPOSITOR.event.onDisable((event) => {
+  event.persist("seen", seen);
+  event.persist("state", COMPOSITOR.power.state);
+});
+"#,
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+        let power = PowerStateSnapshot {
+            external_power: Some(true),
+            logind_lid_actions: Some(shojiwm_lib::power::LogindLidActions {
+                lid: "suspend".into(),
+                external_power: "suspend".into(),
+                docked: "ignore".into(),
+            }),
+        };
+        evaluator.set_power_state(power.clone());
+        evaluator.scheduler_tick(1.0, None, &[]).unwrap();
+        // Unchanged: not reported again.
+        evaluator.set_power_state(power);
+        evaluator.push_resume(ResumeSnapshot {
+            lid_closed: Some(true),
+        });
+        evaluator.scheduler_tick(2.0, None, &[]).unwrap();
+        evaluator.scheduler_tick(3.0, None, &[]).unwrap();
+        let state = evaluator.lifecycle_disable("shutdown").unwrap();
+        let reported = serde_json::json!({
+            "externalPower": true,
+            "logindLidActions": { "lid": "suspend", "externalPower": "suspend", "docked": "ignore" },
+        });
+        assert_eq!(
+            state["seen"],
+            serde_json::json!([["state", reported], ["resume", { "lidClosed": true }]])
+        );
+        assert_eq!(state["state"], reported);
+        drop(evaluator);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn embedded_runtime_ipc_names_clients_and_reports_disconnects() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-ipc-clients-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let socket_path = test_dir.join("ipc.sock");
+        let socket_literal = serde_json::to_string(&socket_path.to_string_lossy()).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+import {{ Box, COMPOSITOR }} from "shoji_wm";
+import {{ createIpcServer }} from "shoji_wm/ipc";
+
+const ipc = createIpcServer({socket_literal});
+const gone = [];
+ipc.handle("who", (_params, client) => client.id);
+ipc.handle("gone", () => gone);
+ipc.handle("slow", () => new Promise((resolve) => setTimeout(() => resolve(7), 50)));
+ipc.onDisconnect((client) => gone.push(client.id));
+COMPOSITOR.window.composition = () => <Box />;
+"#
+            ),
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("test", None).unwrap();
+
+        fn call(reader: &mut BufReader<UnixStream>, id: u64, method: &str) -> serde_json::Value {
+            let request = serde_json::json!({ "id": id, "method": method });
+            reader
+                .get_mut()
+                .write_all(format!("{request}\n").as_bytes())
+                .unwrap();
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["id"], id);
+            response["result"].clone()
+        }
+        let connect = || {
+            let socket = UnixStream::connect(&socket_path).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            BufReader::new(socket)
+        };
+
+        let mut first = connect();
+        assert_eq!(call(&mut first, 1, "who"), 0);
+        assert_eq!(call(&mut first, 2, "who"), 0, "one connection, one id");
+        let mut second = connect();
+        assert_eq!(call(&mut second, 1, "who"), 1);
+        drop(first);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut id = 2;
+        let gone = loop {
+            let gone = call(&mut second, id, "gone");
+            if gone != serde_json::json!([]) || std::time::Instant::now() > deadline {
+                break gone;
+            }
+            id += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(gone, serde_json::json!([0]));
+
+        // A client that closes its end for writing, as `socat` does at the
+        // end of its input, still gets the answer a handler gives later.
+        let mut half = connect();
+        half.get_mut()
+            .write_all(b"{\"id\":1,\"method\":\"slow\"}\n")
+            .unwrap();
+        half.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        half.read_line(&mut response).unwrap();
+        let response: serde_json::Value =
+            serde_json::from_str(&response).expect("the answer was lost");
+        assert_eq!(response["result"], 7);
+
+        evaluator.lifecycle_disable("test").unwrap();
+        drop(evaluator);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn embedded_runtime_reports_keyboard_focus_and_reload() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir = std::env::temp_dir().join(format!(
+            "shojiwm-keyboard-focus-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="focus test" />;
+const focus = [];
+COMPOSITOR.event.onEnable(() => {
+  COMPOSITOR.event.onKeyboardFocusChange((event) => focus.push(event.windowId ?? "none"));
+});
+COMPOSITOR.event.onDisable((event) => event.persist("focus", focus));
+"#,
+        )
+        .unwrap();
+        let focus = |window: Option<&str>, meant_for: &str| KeyboardFocusSnapshot {
+            window_id: window.map(str::to_owned),
+            focused_window_id: Some(meant_for.to_owned()),
+        };
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+        evaluator.scheduler_tick(1.0, None, &[]).unwrap();
+        // The window the keyboard is meant for is not the event's: a
+        // change of it alone reaches no listener.
+        for (tick, window, meant_for) in [
+            (2.0, Some("1"), "1"),
+            (3.0, Some("1"), "2"),
+            (4.0, None, "2"),
+            (5.0, Some("2"), "2"),
+        ] {
+            evaluator.set_keyboard_focus(focus(window, meant_for));
+            evaluator.scheduler_tick(tick, None, &[]).unwrap();
+        }
+        let state = evaluator.lifecycle_disable("reload").unwrap();
+        assert_eq!(state["focus"], serde_json::json!(["1", "none", "2"]));
+        let reloaded = evaluator.fresh_like();
+        reloaded.lifecycle_enable("reload", None).unwrap();
+        reloaded.scheduler_tick(6.0, None, &[]).unwrap();
+        reloaded.scheduler_tick(7.0, None, &[]).unwrap();
+        let state = reloaded.lifecycle_disable("shutdown").unwrap();
+        assert_eq!(state["focus"], serde_json::json!(["2"]));
         drop(reloaded);
         drop(evaluator);
         std::fs::remove_dir_all(test_dir).unwrap();
@@ -6703,10 +7874,8 @@ COMPOSITOR.window.composition = (window) => {
             .join("../..")
             .canonicalize()
             .expect("repository root should exist");
-        let test_dir = std::env::temp_dir().join(format!(
-            "shojiwm-deno-paint-test-{}",
-            std::process::id()
-        ));
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-deno-paint-test-{}", std::process::id()));
         std::fs::create_dir_all(&test_dir).expect("test directory should be created");
         std::fs::write(
             test_dir.join("glow.frag"),
@@ -6796,10 +7965,8 @@ COMPOSITOR.window.composition = (window) => {
             .join("../..")
             .canonicalize()
             .expect("repository root should exist");
-        let test_dir = std::env::temp_dir().join(format!(
-            "shojiwm-deno-popup-test-{}",
-            std::process::id()
-        ));
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-deno-popup-test-{}", std::process::id()));
         std::fs::create_dir_all(&test_dir).expect("test directory should be created");
         let config_path = test_dir.join("config.tsx");
         std::fs::write(
@@ -6907,9 +8074,19 @@ COMPOSITOR.window.composition = () => (
         .expect("test config should be written");
 
         use shojiwm_lib::ssd::{PopupHandlers, PopupMode, PopupNode};
-        fn popups(node: &shojiwm_lib::ssd::DecorationNode, out: &mut Vec<(PopupNode, PopupHandlers)>) {
+        fn popups(
+            node: &shojiwm_lib::ssd::DecorationNode,
+            out: &mut Vec<(PopupNode, PopupHandlers)>,
+        ) {
             if let DecorationNodeKind::Popup(popup) = &node.kind {
-                out.push((*popup, node.interaction.popup.as_deref().cloned().unwrap_or_default()));
+                out.push((
+                    *popup,
+                    node.interaction
+                        .popup
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_default(),
+                ));
             }
             for child in &node.children {
                 popups(child, out);
@@ -6917,14 +8094,18 @@ COMPOSITOR.window.composition = () => (
         }
         let open_states = |cached: &DecorationCachedEvaluationResult| {
             let mut found = Vec::new();
-            for node in cached
-                .node
-                .iter()
-                .chain(cached.node_patches.iter().filter_map(|patch| patch.replacement_node()))
-            {
+            for node in cached.node.iter().chain(
+                cached
+                    .node_patches
+                    .iter()
+                    .filter_map(|patch| patch.replacement_node()),
+            ) {
                 popups(node, &mut found);
             }
-            found.into_iter().map(|(popup, _)| popup.open).collect::<Vec<_>>()
+            found
+                .into_iter()
+                .map(|(popup, _)| popup.open)
+                .collect::<Vec<_>>()
         };
 
         let evaluator = EmbeddedDecorationEvaluator::for_paths(
@@ -6941,11 +8122,23 @@ COMPOSITOR.window.composition = () => (
         let [(hover_popup, hover), (click_popup, click)] = found.as_slice() else {
             panic!("two popups expected: {found:?}");
         };
-        assert_eq!((hover_popup.mode, hover_popup.open), (PopupMode::Auto, false));
+        assert_eq!(
+            (hover_popup.mode, hover_popup.open),
+            (PopupMode::Auto, false)
+        );
         assert!(!click_popup.close_on_escape && click_popup.close_on_outside_press);
-        let interest = hover.interest_change.clone().expect("hover trigger listens to interest");
-        let dismiss = hover.dismiss.clone().expect("auto popups listen to close requests");
-        let press = click.anchor_press.clone().expect("click trigger listens to anchor presses");
+        let interest = hover
+            .interest_change
+            .clone()
+            .expect("hover trigger listens to interest");
+        let dismiss = hover
+            .dismiss
+            .clone()
+            .expect("auto popups listen to close requests");
+        let press = click
+            .anchor_press
+            .clone()
+            .expect("click trigger listens to anchor presses");
         assert!(hover.anchor_press.is_none() && click.interest_change.is_none());
 
         // Hover: opens after the delay.
@@ -6956,7 +8149,10 @@ COMPOSITOR.window.composition = () => (
         let cached = evaluator
             .evaluate_cached_window(&window.id, None, 1200, false)
             .expect("evaluate");
-        assert!(!open_states(&cached).contains(&true), "opened before the delay");
+        assert!(
+            !open_states(&cached).contains(&true),
+            "opened before the delay"
+        );
         evaluator.scheduler_tick(1300.0, None, &[]).expect("tick");
         let cached = evaluator
             .evaluate_cached_window(&window.id, None, 1300, false)
@@ -6978,7 +8174,9 @@ COMPOSITOR.window.composition = () => (
 
         // Click: each anchor press toggles (the hover popup stays closed).
         for (now, open) in [(1500, true), (1600, false)] {
-            evaluator.invoke_handler(&window.id, &press, now).expect("anchor press");
+            evaluator
+                .invoke_handler(&window.id, &press, now)
+                .expect("anchor press");
             let cached = evaluator
                 .evaluate_cached_window(&window.id, None, now, false)
                 .expect("evaluate");
@@ -7089,14 +8287,23 @@ COMPOSITOR.window.composition = () => (
             .evaluate_cached_window(&window.id, None, 1000, false)
             .expect("hovered composition should evaluate");
         assert_ne!(opened_by(&cached), Some(true), "opened without a delay");
-        assert!(cached.next_poll_in_ms.is_some(), "the delay must wake the compositor");
+        assert!(
+            cached.next_poll_in_ms.is_some(),
+            "the delay must wake the compositor"
+        );
 
         for now_ms in [1001, 1500, 2900] {
-            evaluator.scheduler_tick(now_ms as f64, None, &[]).expect("tick");
+            evaluator
+                .scheduler_tick(now_ms as f64, None, &[])
+                .expect("tick");
             let cached = evaluator
                 .evaluate_cached_window(&window.id, None, now_ms, false)
                 .expect("composition should evaluate");
-            assert_ne!(opened_by(&cached), Some(true), "opened early at {now_ms} ms");
+            assert_ne!(
+                opened_by(&cached),
+                Some(true),
+                "opened early at {now_ms} ms"
+            );
         }
 
         evaluator.scheduler_tick(3000.0, None, &[]).expect("tick");
@@ -7291,7 +8498,10 @@ COMPOSITOR.window.composition = (window) => (
         );
         assert!(texts.contains(&"a,12.5".to_owned()), "{texts:?}");
         assert!(texts.contains(&"t=0.125".to_owned()), "{texts:?}");
-        assert!(!texts.iter().any(|text| text.starts_with("b,")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.starts_with("b,")),
+            "{texts:?}"
+        );
 
         // B's frame does not move A's clock: the animation stays put.
         evaluator
@@ -7303,7 +8513,12 @@ COMPOSITOR.window.composition = (window) => (
                 .expect("evaluate"),
         );
         assert!(texts.contains(&"b,25".to_owned()), "{texts:?}");
-        assert!(!texts.iter().any(|text| text.starts_with("t=") && text != "t=0.125"), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.starts_with("t=") && text != "t=0.125"),
+            "{texts:?}"
+        );
 
         // A frame due within the tolerance runs; a frame before it does not.
         // (Due at 22.5.)
@@ -7581,9 +8796,36 @@ COMPOSITOR.window.composition = () => <Box />;
     // runtime directly and watch the process fd table.
     #[test]
     fn embedded_runtime_ipc_does_not_leak_fds_across_reloads() {
-        fn open_fds() -> usize {
+        // Only sockets bound under `dir`: tests in the same process open and
+        // close their own descriptors in parallel, so the whole fd table moves
+        // under this test.
+        fn own_socket_fds(dir: &std::path::Path) -> usize {
+            let dir = dir.to_string_lossy();
+            let inodes: std::collections::HashSet<String> =
+                std::fs::read_to_string("/proc/net/unix")
+                    .unwrap_or_default()
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| {
+                        let fields: Vec<&str> = line.split_whitespace().collect();
+                        (fields.len() >= 8 && fields[7].starts_with(dir.as_ref()))
+                            .then(|| fields[6].to_owned())
+                    })
+                    .collect();
             std::fs::read_dir("/proc/self/fd")
-                .map(|entries| entries.count())
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                        .filter(|target| {
+                            target
+                                .to_str()
+                                .and_then(|target| target.strip_prefix("socket:["))
+                                .and_then(|target| target.strip_suffix(']'))
+                                .is_some_and(|inode| inodes.contains(inode))
+                        })
+                        .count()
+                })
                 .unwrap_or(0)
         }
 
@@ -7593,8 +8835,8 @@ COMPOSITOR.window.composition = () => <Box />;
             .expect("repository root should exist");
         // Keep an encoded-looking segment in the path so the runtime's manual
         // file URL conversion cannot accidentally decode it into a space.
-        let test_dir = std::env::temp_dir()
-            .join(format!("shojiwm-ipc%20reload-test-{}", std::process::id()));
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-ipc%20reload-test-{}", std::process::id()));
         std::fs::create_dir_all(&test_dir).expect("test directory should be created");
 
         let mut baseline = 0usize;
@@ -7635,6 +8877,10 @@ COMPOSITOR.window.composition = () => <Box />;
             socket
                 .write_all(b"{\"id\":1,\"method\":\"ping\"}\n")
                 .expect("IPC request should be written");
+            assert!(
+                own_socket_fds(&test_dir) > 0,
+                "the IPC server's socket should be counted while it serves"
+            );
             let mut response = String::new();
             BufReader::new(socket)
                 .read_line(&mut response)
@@ -7653,11 +8899,11 @@ COMPOSITOR.window.composition = () => <Box />;
             // Let the first couple of cycles settle before sampling, so
             // one-off allocations are not counted as growth.
             if cycle == 1 {
-                baseline = open_fds();
+                baseline = own_socket_fds(&test_dir);
             }
         }
 
-        let after = open_fds();
+        let after = own_socket_fds(&test_dir);
         assert!(
             after <= baseline + 2,
             "IPC sockets leaked across reloads: {baseline} fds after cycle 1, {after} after cycle 5"
@@ -7792,6 +9038,8 @@ COMPOSITOR.window.composition = () => <Box />;
             subpixel: Default::default(),
             detected_subpixel: Default::default(),
             hdr_supported: false,
+            hdr_capabilities: None,
+            hdr: None,
             hdmi: None,
             position: OutputPositionSnapshot { x: 0, y: 0 },
             scale: 1.0,
@@ -7981,17 +9229,16 @@ COMPOSITOR.event.onPointerMove(() => {{}});
     // The runtime copies output snapshots and config entries field by field
     // (packages/shoji_wm/src/output.ts), so a field missing there vanishes
     // without an error: `hdmi` never reached MinkaConf and the HDR luminance
-    // override never reached the compositor, until 11/9/2026.
+    // override never reached the compositor, until 11/9/2026. The HDR
+    // capabilities and state ride the same copy.
     #[test]
     fn runtime_keeps_hdmi_and_hdr_luminance_through_output_state_and_config() {
         let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
             .expect("repository root should exist");
-        let test_dir = std::env::temp_dir().join(format!(
-            "shojiwm-output-fields-test-{}",
-            std::process::id()
-        ));
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-output-fields-test-{}", std::process::id()));
         std::fs::create_dir_all(&test_dir).expect("test directory should be created");
         let socket_path = test_dir.join("fields.sock");
         let socket_literal =
@@ -8026,6 +9273,20 @@ COMPOSITOR.output.configure(() => ({{
             max_tmds_khz: Some(600_000),
             max_bandwidth_gbps: Some(18.0),
         });
+        output.hdr_supported = true;
+        output.hdr_capabilities = Some(shojiwm_lib::ssd::HdrCapabilitiesSnapshot {
+            pq: true,
+            hlg: false,
+            max_luminance: Some(616.0),
+            max_frame_average_luminance: None,
+            min_luminance: Some(0.5),
+            max_sdr_luminance: None,
+        });
+        output.hdr = Some(shojiwm_lib::ssd::HdrStateSnapshot {
+            max_luminance: 420.0,
+            min_luminance: 0.05,
+            sdr_luminance: 203.0,
+        });
         evaluator.set_display_state(std::collections::BTreeMap::from([(
             "TEST-1".to_string(),
             output,
@@ -8039,18 +9300,17 @@ COMPOSITOR.output.configure(() => ({{
             _ => None,
         })
         .expect("the output factory should produce a display config")
-            .outputs
-            .remove("TEST-1")
-            .flatten()
-            .expect("TEST-1 should be configured");
+        .outputs
+        .remove("TEST-1")
+        .flatten()
+        .expect("TEST-1 should be configured");
         let hdr = config.hdr.expect("hdr should be configured");
         assert!(hdr.enabled());
         let options = hdr.options().expect("hdr should carry its settings");
         assert_eq!(options.max_luminance, Some(420.0));
         assert_eq!(options.min_luminance, Some(0.05));
 
-        let mut socket =
-            UnixStream::connect(&socket_path).expect("IPC server should be listening");
+        let mut socket = UnixStream::connect(&socket_path).expect("IPC server should be listening");
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("read timeout should be configured");
@@ -8066,6 +9326,14 @@ COMPOSITOR.output.configure(() => ({{
         let hdmi = &parsed["result"]["TEST-1"]["hdmi"];
         assert_eq!(hdmi["standard"], "HDMI 2.0");
         assert_eq!(hdmi["maxTmdsKhz"], 600_000);
+        let capabilities = &parsed["result"]["TEST-1"]["hdrCapabilities"];
+        assert_eq!(capabilities["pq"], true);
+        assert_eq!(capabilities["maxLuminance"], 616.0);
+        assert_eq!(capabilities["minLuminance"], 0.5);
+        assert!(capabilities.get("maxFrameAverageLuminance").is_none());
+        let hdr = &parsed["result"]["TEST-1"]["hdr"];
+        assert_eq!(hdr["maxLuminance"], 420.0);
+        assert_eq!(hdr["sdrLuminance"], 203.0);
 
         evaluator
             .lifecycle_disable("test")
@@ -8307,7 +9575,10 @@ COMPOSITOR.event.onPointerMoveAsync(() => {});
         assert!(validate_layer_effect_config(in_front).is_err());
 
         let popup_behind = WindowEffectConfig {
-            behind: slot(EffectInput::PopupSource(WindowSourceInclude::Full), EffectRegion::Input),
+            behind: slot(
+                EffectInput::PopupSource(WindowSourceInclude::Full),
+                EffectRegion::Input,
+            ),
             ..Default::default()
         };
         assert!(validate_popup_effect_config(popup_behind).is_err());
@@ -8375,9 +9646,12 @@ COMPOSITOR.output.configure(() => ({{
             _ => None,
         })
         .expect("the output factory should produce a display config")
-            .outputs;
+        .outputs;
         let subpixel_of = |config: Option<Option<shojiwm_lib::config::RuntimeOutputConfig>>| {
-            config.flatten().expect("output should be configured").subpixel
+            config
+                .flatten()
+                .expect("output should be configured")
+                .subpixel
         };
         assert_eq!(
             subpixel_of(outputs.remove("TEST-1")),
@@ -8389,8 +9663,7 @@ COMPOSITOR.output.configure(() => ({{
             "a mirror entry keeps its panel's layout"
         );
 
-        let mut socket =
-            UnixStream::connect(&socket_path).expect("IPC server should be listening");
+        let mut socket = UnixStream::connect(&socket_path).expect("IPC server should be listening");
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("read timeout should be configured");
