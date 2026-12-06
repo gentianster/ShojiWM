@@ -70,14 +70,14 @@ this build setup does not claim to fix clipboard behavior or retry until success
 
 - **shoji_wm** (compositor)
   - Installed at: `/usr/bin/shoji_wm`
-  - sha256: `6cbe48afa897195037ccbbd1fbf6da6e385854d26d11e123b527fda2e5803f10`
-  - Source: gentianster/ShojiWM `b947f690b29fae64fe2397c1fbecfb7fe758d578`
-    (main; merge of PR #5, session-lock commit-timing fix `aae6391`)
-  - Built on gebuntu with system cargo/rustc 1.93.1 (see the toolchain note above).
-  - Live-verified by the user on 2026-11-07 (lock screen locks and unlocks).
+  - sha256: `3e910ea332459f770544c8196615cd3356193c074a0fda5986b4cb8ffc6f581f`
+  - Source: gentianster/ShojiWM `272b0c757510997ec107c9c2e23bd33ef8f81b71`
+    (`sync/upstream-2026-12`; upstream `bea4dev/ShojiWM` `d5aa1bd` sync + satellite pin `2e0ffed`)
+  - Deployed: 2026-12-06 (paired with `/usr/lib/shojiwm` SDK & `tools/decoration-runtime.ts`; pending next session login for live compositor verification).
+  - Built on gebuntu with system cargo/rustc 1.93.1 and `libdisplay-info-dev` 0.3.0-1.
 - **xwayland-satellite** (build-time dependency of the compositor)
   - Pinned in `Cargo.lock` to gentianster/xwayland-satellite
-    `06511b6d08665ed55f4966f2e24fa387e58c9d17` (version 0.8.3).
+    `2e0ffed59b1f45ce642bb0078386f83afff9bfb8` (version 0.8.3; upstream `Supreeeme/xwayland-satellite` `6f6b617` sync).
   - Builds use this lockfile pin. Known limitation: `tools/desktop.py satellite-test`
     exercises the sibling `xwayland-satellite` checkout
     (`SATELLITE = ROOT / "xwayland-satellite"`), not the pinned revision, so its
@@ -85,22 +85,26 @@ this build setup does not claim to fix clipboard behavior or retry until success
     desktop.py.
 - **xdg-desktop-portal-shojiwm** (portal backend)
   - Installed at: `/usr/bin/xdg-desktop-portal-shojiwm`
-  - sha256: `1fc25cb2939ab42f770b8330446b087f0590ee57717ad000d3b725d2a747ebd3`
-  - File on disk dated 2026-10-10 23:25 (27,912,752 bytes).
-  - Source in this repo: `src/xdg-desktop-portal-shojiwm`; install assets in
-    `dist/` (`install-portal.sh`, service files).
-  - **The source revision that produced the installed binary was not recorded.**
+  - sha256: `747a179cbcc7b7edc0e8c53f149d620b015b9618221b2c10584ffc5f7b534f3b`
+  - Source: gentianster/ShojiWM `272b0c757510997ec107c9c2e23bd33ef8f81b71`
+    (`sync/upstream-2026-12`; includes Screenshot portal + merged searchable picker UI).
+  - Deployed: 2026-12-06 (alongside `/usr/share/xdg-desktop-portal/portals/shojiwm.portal` advertising `ScreenCast;Screenshot`).
 
 ### Deploy convention for /usr/bin/shoji_wm
 
 - Stage the new binary, verify its sha256, then atomically rename it into place
   with `mv -T` (a running session keeps the old inode).
 - Keep the replaced binary as `/usr/bin/.shoji_wm.before-<name>`.
-- Current backups on gebuntu: `.before-session-lock-fix-20261107`
-  (sha256 `46f6dba6b2a8696b0b182ef96e21043cb2a3e30de75715ff53b3c37c642270cd`),
-  `.before-satellite-pin-20261107`, `.before-integration-20261107`,
-  `.before-rebuild-20261107`, `.before-numlock`, `.before-fullscreen-fix`,
-  `.before-bookmark-position-fix`.
+- Current backups on gebuntu:
+  - `/usr/bin/.shoji_wm.before-upstream-sync-20261206` (sha256 `4499b4ea62ba232b88326057c5001f00ce262b75d91cb75de7cfb78bae009a5f`)
+  - `/usr/bin/.xdg-desktop-portal-shojiwm.before-upstream-sync-20261206` (sha256 `b948936d8e8e89bd8d4181f070f7142bcb9c39cc4280e052fa193fb880a375dd`)
+  - `/usr/lib/.shojiwm.before-upstream-sync-20261206`
+  - `/usr/share/xdg-desktop-portal/portals/.shojiwm.portal.before-upstream-sync-20261206`
+  - Older backups: `.before-overlay-autoclear-20261127`, `.before-perf-opt-20261121`,
+    `.before-session-lock-fix-20261107` (sha256 `46f6dba6b2a8696b0b182ef96e21043cb2a3e30de75715ff53b3c37c642270cd`),
+    `.before-satellite-pin-20261107`, `.before-integration-20261107`,
+    `.before-rebuild-20261107`, `.before-numlock`, `.before-fullscreen-fix`,
+    `.before-bookmark-position-fix`, and `.xdg-desktop-portal-shojiwm.before-preview-fix-20261110`.
 
 ### Standing rule
 
