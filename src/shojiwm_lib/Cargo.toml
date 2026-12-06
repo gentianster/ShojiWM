@@ -13,7 +13,7 @@ smithay = { workspace = true, features = ["use_system_lib", "xwayland"] }
 smithay-drm-extras = { workspace = true }
 # xwayland-satellite, run in-process on its own thread (see
 # `xwayland_satellite.rs`). Renamed so the crate does not clash with that module.
-satellite = { package = "xwayland-satellite", git = "https://github.com/gentianster/xwayland-satellite.git", rev = "06511b6d08665ed55f4966f2e24fa387e58c9d17" }
+satellite = { package = "xwayland-satellite", git = "https://github.com/gentianster/xwayland-satellite.git", rev = "2e0ffed59b1f45ce642bb0078386f83afff9bfb8" }
 wayland-protocols = { version = "0.32.12", features = ["server", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["server"] }
 # KDE-private protocols that plasmashell needs (taskbar window list, popup
