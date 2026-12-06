@@ -8,8 +8,8 @@ use shojiwm_lib::ssd::{
     DecorationInteractionSnapshot, ManagedWindowAnimationMode, ManagedWindowAnimationSnapshot,
     ManagedWindowPointAnimationSnapshot, ManagedWindowPointSnapshot,
     ManagedWindowRectAnimationSnapshot, ManagedWindowScalarAnimationSnapshot, RuntimeWindowAction,
-    WaylandWindowAction, WaylandWindowSnapshot, WindowDecorationStateSnapshot, WindowIconSnapshot,
-    window_model::WindowSizeConstraintsSnapshot,
+    WaylandWindowAction, WaylandWindowSnapshot, WindowContentType, WindowDecorationStateSnapshot,
+    WindowIconSnapshot, window_model::WindowSizeConstraintsSnapshot,
 };
 
 use crate::{
@@ -37,6 +37,9 @@ pub(crate) struct WindowSignals {
     pub parent_id: Signal<Option<String>>,
     pub plasma: Signal<Option<PlasmaSurfaceSnapshot>>,
     pub minimized_geometry: Signal<Option<Rect>>,
+    pub foreign_toplevel_id: Signal<Option<String>>,
+    pub tag: Signal<Option<String>>,
+    pub content_type: Signal<Option<WindowContentType>>,
     pub icon: Signal<Option<WindowIconSnapshot>>,
     pub interaction: Signal<DecorationInteractionSnapshot>,
     pub decoration: Signal<WindowDecorationStateSnapshot>,
@@ -61,6 +64,9 @@ impl WindowSignals {
             parent_id: scope.signal(snapshot.parent_id.clone()),
             plasma: scope.signal(snapshot.plasma.clone()),
             minimized_geometry: scope.signal(snapshot.minimized_geometry.map(Into::into)),
+            foreign_toplevel_id: scope.signal(snapshot.foreign_toplevel_id.clone()),
+            tag: scope.signal(snapshot.tag.clone()),
+            content_type: scope.signal(snapshot.content_type),
             icon: scope.signal(snapshot.icon.clone()),
             interaction: scope.signal(snapshot.interaction.clone()),
             decoration: scope.signal(snapshot.decoration),
@@ -84,7 +90,12 @@ impl WindowSignals {
         self.is_transient.set(snapshot.is_transient);
         self.parent_id.set(snapshot.parent_id.clone());
         self.plasma.set(snapshot.plasma.clone());
-        self.minimized_geometry.set(snapshot.minimized_geometry.map(Into::into));
+        self.minimized_geometry
+            .set(snapshot.minimized_geometry.map(Into::into));
+        self.foreign_toplevel_id
+            .set(snapshot.foreign_toplevel_id.clone());
+        self.tag.set(snapshot.tag.clone());
+        self.content_type.set(snapshot.content_type);
         self.icon.set(snapshot.icon.clone());
         self.interaction.set(snapshot.interaction.clone());
         self.decoration.set(snapshot.decoration);
@@ -143,6 +154,15 @@ window_signals! {
     /// (`org_kde_plasma_window.set_minimized_geometry`); `None` when no
     /// taskbar set one.
     minimized_geometry: Option<Rect>,
+    /// The window's `identifier` on `ext-foreign-toplevel-list-v1`, the key
+    /// taskbars and screen capture clients know it by; `None` until mapped.
+    foreign_toplevel_id: Option<String>,
+    /// The tag the client gave the window with `xdg-toplevel-tag-v1`, such as
+    /// "main window" or "settings": untranslated and stable across restarts.
+    tag: Option<String>,
+    /// What the client says it shows (`wp-content-type-v1`): photo, video or
+    /// game; `None` when it said nothing.
+    content_type: Option<WindowContentType>,
     icon: Option<WindowIconSnapshot>,
     interaction: DecorationInteractionSnapshot,
     decoration: WindowDecorationStateSnapshot,
@@ -173,6 +193,28 @@ impl Window {
         }
     }
 
+    /// Draw this window's decoration at `scale` times its authored size:
+    /// every length in its view (sizes, offsets, spacing, borders, radii,
+    /// shadows, fonts, popup offsets) is multiplied, so text stays sharp and
+    /// hit testing follows. A label without a font size or line height gets
+    /// the defaults' scaled values. Shader uniforms are not touched, nor is
+    /// the window's rect: a config that reserves room for its decoration
+    /// (a titlebar height in the managed rect) scales that itself. The
+    /// default is 1; a change rebuilds the whole view.
+    pub fn set_ui_scale(&self, scale: f64) {
+        let Some(entry) = self.entry() else {
+            return;
+        };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        if entry.context.ui_scale.replace(scale) != scale {
+            entry.context.mark_full();
+        }
+    }
+
     /// Whether the window still exists.
     pub fn is_alive(&self) -> bool {
         self.entry().is_some()
@@ -182,6 +224,15 @@ impl Window {
         self.entry()
             .map(|entry| entry.id.to_string())
             .unwrap_or_default()
+    }
+
+    /// The process behind the window's client, from its socket credentials;
+    /// `None` when unknown or once the window is gone. X11 windows through
+    /// xwayland-satellite have none; on the built-in Xwayland fallback it is the
+    /// client-written `_NET_WM_PID`. It is the process that connected, not
+    /// necessarily the one the config spawned.
+    pub fn pid(&self) -> Option<i32> {
+        self.entry().and_then(|entry| entry.snapshot.borrow().pid)
     }
 
     /// The window's rect: the managed rect when the composition set one,
@@ -256,8 +307,28 @@ impl Window {
         self.act(WaylandWindowAction::Unfullscreen);
     }
 
+    /// Focus the window on the config's own initiative, at its open for
+    /// one. The compositor refuses it for a window that opened before the
+    /// one the keyboard is meant for while the user has used neither.
     pub fn focus(&self) {
         self.act(WaylandWindowAction::Focus);
+    }
+
+    /// Take the keyboard from the window if it has it, and close its open
+    /// menus; no window has it then, until one is focused, also across a
+    /// session lock. A layer surface holding the keyboard keeps it.
+    pub fn unfocus(&self) {
+        self.act(WaylandWindowAction::Unfocus);
+    }
+
+    /// Focus the window because the user picked it, when the pick reaches
+    /// the config outside an input event: over its socket, after a timer.
+    /// Never refused the way [`Self::focus`] is, and the window counts as
+    /// used, as a taskbar pick does. A key binding, a decoration click or an
+    /// input grab runs inside the input event, where `focus` is already the
+    /// user's.
+    pub fn focus_on_request(&self) {
+        self.act(WaylandWindowAction::FocusOnRequest);
     }
 
     /// Let the compositor animate the managed rect / offset / opacity.
@@ -306,9 +377,13 @@ impl Window {
 
 fn empty_snapshot() -> WaylandWindowSnapshot {
     WaylandWindowSnapshot {
+        pid: None,
         output_name: None,
         plasma: None,
         minimized_geometry: None,
+        foreign_toplevel_id: None,
+        tag: None,
+        content_type: None,
         id: String::new(),
         title: String::new(),
         app_id: None,

@@ -32,11 +32,7 @@ use smithay::{
     wayland::{
         background_effect::BackgroundEffectSurfaceCachedState,
         compositor::{
-            RectangleKind, 
-            RegionAttributes, 
-            SurfaceAttributes,
-            TraversalAction, 
-            with_states,
+            RectangleKind, RegionAttributes, SurfaceAttributes, TraversalAction, with_states,
             with_surface_tree_downward,
         },
         session_lock::LockSurface,
@@ -59,7 +55,9 @@ pub enum WindowClipElement {
 
 /// Color-management tags of a window's surface tree, keyed by the element id
 /// `WaylandSurfaceRenderElement` derives from each surface.
-fn surface_descriptions(window: &Window) -> std::collections::HashMap<Id, crate::color::ImageDescription> {
+fn surface_descriptions(
+    window: &Window,
+) -> std::collections::HashMap<Id, crate::color::ImageDescription> {
     match window.underlying_surface() {
         // Skipped entirely until something in the session has ever been
         // tagged, which is one relaxed atomic load in the common case.
@@ -79,9 +77,7 @@ fn surface_descriptions(window: &Window) -> std::collections::HashMap<Id, crate:
                 // window that maps.
                 |surface, states, _| {
                     if let Some(description) =
-                        crate::protocols::color_management::image_description_from_states(
-                            states,
-                        )
+                        crate::protocols::color_management::image_description_from_states(states)
                     {
                         found.insert(Id::from_wayland_resource(surface), description);
                     }
@@ -145,7 +141,8 @@ fn raw_or_color_converted(
         return Ok(WindowClipElement::Raw(element));
     };
     let is_root = root_id.is_some_and(|root_id| Element::id(&element) == root_id);
-    let converted = ClippedSurfaceElement::color_only(renderer, element, output_scale, description)?;
+    let converted =
+        ClippedSurfaceElement::color_only(renderer, element, output_scale, description)?;
     Ok(if is_root {
         WindowClipElement::Clipped(converted)
     } else {
@@ -350,14 +347,16 @@ pub fn layer_effect_region_bounds(
             };
             input_region
         }
-        crate::ssd::EffectRegion::BlurRegion => with_states(layer_surface.wl_surface(), |states| {
-            states
-                .cached_state
-                .get::<BackgroundEffectSurfaceCachedState>()
-                .current()
-                .blur_region
-                .clone()
-        })?,
+        crate::ssd::EffectRegion::BlurRegion => {
+            with_states(layer_surface.wl_surface(), |states| {
+                states
+                    .cached_state
+                    .get::<BackgroundEffectSurfaceCachedState>()
+                    .current()
+                    .blur_region
+                    .clone()
+            })?
+        }
     };
     region_bounds_within_layer(&region, layer_rect)
 }
@@ -778,33 +777,42 @@ where
         .collect()
 }
 
+/// What a window draws while it is drawn as one texture (a scale animation): the decoration, the
+/// client's surfaces, and what the decoration paints past them, `paint_rects` (the logical bounds
+/// of its paint items: outer `boxShadow`s, `paint` outsets). Without those, a window's shadow was
+/// cut away for as long as it was scaled, as while it opened.
 pub fn snapshot_bounds(
     window: &Window,
     location: Point<i32, Logical>,
     root_rect: crate::ssd::LogicalRect,
     content_clip: Option<ContentClip>,
+    paint_rects: impl IntoIterator<Item = crate::ssd::LogicalRect>,
 ) -> crate::ssd::LogicalRect {
-    if content_clip.is_some_and(|clip| clip.clips_surface) {
-        return root_rect;
-    }
+    let base = if content_clip.is_some_and(|clip| clip.clips_surface) {
+        root_rect
+    } else {
+        let bbox = window.bbox();
+        let surface = crate::ssd::LogicalRect::new(
+            location.x + bbox.loc.x,
+            location.y + bbox.loc.y,
+            bbox.size.w,
+            bbox.size.h,
+        );
+        union_rect(root_rect, surface)
+    };
+    paint_rects
+        .into_iter()
+        .filter(|rect| rect.width > 0 && rect.height > 0)
+        .fold(base, union_rect)
+}
 
-    let bbox = window.bbox();
-    let surface = crate::ssd::LogicalRect::new(
-        location.x + bbox.loc.x,
-        location.y + bbox.loc.y,
-        bbox.size.w,
-        bbox.size.h,
-    );
-    let left = root_rect.x.min(surface.x);
-    let top = root_rect.y.min(surface.y);
-    let right = root_rect
-        .x
-        .saturating_add(root_rect.width)
-        .max(surface.x.saturating_add(surface.width));
-    let bottom = root_rect
-        .y
-        .saturating_add(root_rect.height)
-        .max(surface.y.saturating_add(surface.height));
+fn union_rect(a: crate::ssd::LogicalRect, b: crate::ssd::LogicalRect) -> crate::ssd::LogicalRect {
+    let left = a.x.min(b.x);
+    let top = a.y.min(b.y);
+    let right = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
+    let bottom =
+        a.y.saturating_add(a.height)
+            .max(b.y.saturating_add(b.height));
     crate::ssd::LogicalRect::new(left, top, right - left, bottom - top)
 }
 
@@ -1099,10 +1107,7 @@ pub fn clipped_surface_elements(
         .iter()
         .map(|element| Element::geometry(element, output_scale))
         .collect::<Vec<_>>();
-    let element_srcs = elements
-        .iter()
-        .map(Element::src)
-        .collect::<Vec<_>>();
+    let element_srcs = elements.iter().map(Element::src).collect::<Vec<_>>();
     let selected_indices = geometry
         .map(|forced_geometry| {
             let best_score = element_geometries
@@ -1178,12 +1183,7 @@ pub fn clipped_surface_elements(
                 if Element::id(&element) == &root_id {
                     // Resolve before the move: `element` is consumed below.
                     let element_description =
-                        surface_descriptions
-                            .get(
-                                Element::id(
-                                    &element,
-                                ),
-                            ).copied();
+                        surface_descriptions.get(Element::id(&element)).copied();
                     output.push(WindowClipElement::Clipped(ClippedSurfaceElement::new(
                         renderer,
                         element,
@@ -1224,12 +1224,7 @@ pub fn clipped_surface_elements(
                     );
                 }
                 // Resolve before the move: `element` is consumed below.
-                let element_description = surface_descriptions
-                    .get(
-                        Element::id(
-                            &element,
-                        )
-                    ).copied();
+                let element_description = surface_descriptions.get(Element::id(&element)).copied();
                 if geometry_override.is_some() {
                     ClippedSurfaceElement::new(
                         renderer,
@@ -1285,6 +1280,38 @@ pub fn clipped_popup_elements(
 }
 
 #[cfg(test)]
+mod alpha_modifier_tests {
+    use smithay::backend::renderer::{element::Element, test::DummyRenderer};
+
+    use super::surface_elements;
+
+    /// A client's `wp_alpha_modifier_v1` multiplier scales the alpha the
+    /// compositor draws a window with, rather than replacing it.
+    #[test]
+    fn client_alpha_multiplier_composes_with_window_opacity() {
+        let mut client = crate::presentation_test_client::TestClient::new();
+        let alpha = |client: &crate::presentation_test_client::TestClient| {
+            surface_elements(
+                &client.window(),
+                &mut DummyRenderer,
+                (0, 0).into(),
+                1.0.into(),
+                0.5,
+            )
+            .iter()
+            .map(Element::alpha)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(alpha(&client), [0.5]);
+
+        client.set_alpha_multiplier(0.5);
+        let faded = alpha(&client);
+        assert_eq!(faded.len(), 1);
+        assert!((faded[0] - 0.25).abs() < 1e-6, "{faded:?}");
+    }
+}
+
+#[cfg(test)]
 mod region_bounds_tests {
     use super::*;
 
@@ -1292,7 +1319,9 @@ mod region_bounds_tests {
         RegionAttributes {
             rects: rects
                 .iter()
-                .map(|(kind, (x, y, w, h))| (*kind, Rectangle::new((*x, *y).into(), (*w, *h).into())))
+                .map(|(kind, (x, y, w, h))| {
+                    (*kind, Rectangle::new((*x, *y).into(), (*w, *h).into()))
+                })
                 .collect(),
         }
     }

@@ -17,6 +17,7 @@ import type {
   WaylandWindowSnapshot,
   ManagedWindowState,
   PlasmaSurfaceState,
+  WindowContentType,
   WindowIcon,
   WindowDecorationState,
   WindowPosition,
@@ -42,6 +43,9 @@ interface MutableWindowSignals {
   parentId: Signal<string | undefined>;
   plasma: Signal<PlasmaSurfaceState | undefined>;
   minimizedGeometry: Signal<WindowPosition | undefined>;
+  foreignToplevelId: Signal<string | undefined>;
+  tag: Signal<string | undefined>;
+  contentType: Signal<WindowContentType | undefined>;
   icon: Signal<WindowIcon | undefined>;
   interaction: Signal<WindowCompositionInteractionSnapshot>;
   decoration: Signal<WindowDecorationState>;
@@ -81,6 +85,9 @@ export function createReactiveWindow(
     parentId: signal(snapshot.parentId),
     plasma: signal(snapshot.plasma),
     minimizedGeometry: signal(snapshot.minimizedGeometry),
+    foreignToplevelId: signal(snapshot.foreignToplevelId),
+    tag: signal(snapshot.tag),
+    contentType: signal(snapshot.contentType),
     icon: signal(snapshot.icon),
     interaction: signal(snapshot.interaction),
     decoration: signal(snapshot.decoration),
@@ -183,6 +190,10 @@ export function createReactiveWindow(
     parentId: signals.parentId,
     plasma: signals.plasma,
     minimizedGeometry: signals.minimizedGeometry,
+    foreignToplevelId: signals.foreignToplevelId,
+    tag: signals.tag,
+    pid: snapshot.pid,
+    contentType: signals.contentType,
     icon: signals.icon,
     interaction: signals.interaction,
     decoration: signals.decoration,
@@ -205,6 +216,8 @@ export function createReactiveWindow(
     fullscreen: actions.fullscreen,
     unfullscreen: actions.unfullscreen,
     focus: actions.focus,
+    unfocus: actions.unfocus,
+    focusOnRequest: actions.focusOnRequest,
     scheduleAnimation: actions.scheduleAnimation,
     cancelAnimation: actions.cancelAnimation,
     setCloseAnimationDuration: actions.setCloseAnimationDuration,
@@ -236,6 +249,9 @@ export function createReactiveWindow(
         signals.isResizable.value = nextSnapshot.isResizable;
         signals.isTransient.value = nextSnapshot.isTransient;
         signals.parentId.value = nextSnapshot.parentId;
+        signals.foreignToplevelId.value = nextSnapshot.foreignToplevelId;
+        signals.tag.value = nextSnapshot.tag;
+        signals.contentType.value = nextSnapshot.contentType;
         signals.output.value = nextSnapshot.outputName;
         // Object fields: every snapshot from Rust deserializes to a *new*
         // object reference with identical content. A naive write would

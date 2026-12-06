@@ -7,7 +7,7 @@ sidebar_position: 5
 ## Keyboard shortcuts
 
 `COMPOSITOR.key.bind(id, shortcut, handler, options?)` registers a
-compositor-level keyboard or mouse-wheel shortcut.
+compositor-level keyboard, mouse side-button or mouse-wheel shortcut.
 
 ```ts
 COMPOSITOR.key.bind('terminal', 'Super+T', () => {
@@ -20,7 +20,7 @@ COMPOSITOR.key.bind('terminal', 'Super+T', () => {
 | `id` | `string` | Unique name (shown in help UIs). Re-binding the same id replaces it. |
 | `shortcut` | `string` | Modifier+key notation, e.g. `"Super+Shift+Left"` |
 | `handler` | `() => void` | Called when the shortcut fires |
-| `options` | `{on?: "press" \| "release", within?: number}` | When to fire — defaults to `"press"`. `within`: see [tap bindings](#tap-bindings-on-release) |
+| `options` | `{on?: "press" \| "release", within?: number, transparent?: boolean, nonConsuming?: boolean}` | When to fire — defaults to `"press"`. `within`: see [tap bindings](#tap-bindings-on-release) |
 
 ### Shortcut syntax
 
@@ -29,6 +29,15 @@ Combine modifiers and a key with `+`:
 - **Modifiers:** `Super`, `Ctrl`, `Shift`, `Alt`
 - **Keys:** letters (`T`, `Q`), arrows (`Left`, `Right`, `Up`, `Down`),
   function keys (`F`), etc.
+- **Key codes:** `code:<xkb keycode>` names the physical key, whatever the
+  layout puts on it; the code is the evdev code plus 8, as `wev` prints it.
+  On a layout whose number row gives symbols without Shift (French AZERTY),
+  `Super+code:10` to `Super+code:19` still mean the keys marked 1 to 0.
+- **Mouse buttons:** `MouseLeft` (`BTN_LEFT`, 272), `MouseRight` (`BTN_RIGHT`,
+  273), `MouseMiddle` (`BTN_MIDDLE`, 274), and the side buttons `MouseBack`
+  (`BTN_SIDE`, 275) and `MouseForward` (`BTN_EXTRA`, 276). Names are
+  case-insensitive and use the default `on: "press"` phase. Release-only
+  button bindings are rejected.
 - **Mouse wheel:** `WheelScrollUp`, `WheelScrollDown`, `WheelScrollLeft`,
   `WheelScrollRight`. Wheel shortcuts fire on discrete mouse-wheel events;
   touchpad scrolling remains continuous and is forwarded normally. Wheel
@@ -42,7 +51,16 @@ COMPOSITOR.key.bind('screenshot', 'Super+P', () => {
 });
 COMPOSITOR.key.bind('focus-left', 'Super+WheelScrollUp', () => focusTile(-1));
 COMPOSITOR.key.bind('focus-right', 'Super+WheelScrollDown', () => focusTile(1));
+COMPOSITOR.key.bind('focus-left-button', 'Super+MouseBack', () => focusTile(-1));
+COMPOSITOR.key.bind('focus-right-button', 'Super+MouseForward', () => focusTile(1));
 ```
+
+Side-button bindings require the configured modifiers to match exactly. For
+example, `Super+MouseForward` leaves plain `MouseForward` available to the
+focused application or game. A matched binding consumes both the press and its
+release, even if the modifier is released first, and does not trigger a bare
+modifier tap binding. System side-button shortcuts do not run while the session
+is locked or a modal input grab is held.
 
 ### Tap bindings (`on: "release"`)
 
@@ -55,6 +73,10 @@ allowing `Super` to act as a modifier for other shortcuts.
 COMPOSITOR.key.bind('launcher-tap', 'Super', openLauncher, {on: 'release'});
 ```
 
+A key down for more than a minute no longer counts as pressed, so that a release
+the compositor never received (a KVM switch, an unplugged keyboard) cannot block
+tap bindings for good. A key really held that long does not cancel a tap either.
+
 Add `within` (milliseconds) to fire only on a quick tap. Holding the modifier
 longer, for a drag or while
 [ignoring a game's pointer lock](./cursor.md#ignoring-app-pointer-locks),
@@ -63,6 +85,88 @@ then no longer opens the launcher on release. The default config uses 300 ms.
 ```ts
 COMPOSITOR.key.bind('launcher-tap', 'Super', openLauncher, {on: 'release', within: 300});
 ```
+
+### Releasing a modifier after a chord (`transparent`)
+
+A tap binding stays quiet when the modifier was held for something else. Add
+`transparent: true` to fire whenever the modifier goes up, after a chord too.
+A window switcher opened on `Alt+Tab` commits its choice this way when `Alt`
+is let go:
+
+```ts
+COMPOSITOR.key.bind('switcher-next', 'Alt+Tab', () => switcher.next());
+COMPOSITOR.key.bind('switcher-commit', 'Alt', () => switcher.commit(), {
+  on: 'release',
+  transparent: true,
+});
+```
+
+It fires once the keyboard's modifier state no longer has the modifier,
+whatever took it away: the key's release (with both `Alt` keys down, the
+second one), or a virtual keyboard clearing it without a key event, as
+`wtype -M alt -k Tab -m alt` does. A bare tap fires it too. `within` does not
+apply. Like other bindings it does not fire while the session is locked or an
+input grab takes the keyboard. In Rust it is `KeyBindOptions::new().on_release().transparent()`.
+
+It fires after every use of the modifier, not only the chord you have in mind:
+a `Shift` binding fires after each capital letter, an `Alt` one after an
+Alt+drag of a window. Have the handler do nothing when there is nothing to
+finish, such as a switcher that is not open.
+
+### Repeating and locked bindings
+
+`repeat: true` fires the handler again while the key is held, after the
+keyboard's `repeatDelay` and then `repeatRate` times a second (see
+[Input](./input.md)). Pressing any other key stops it. `locked: true` lets the
+binding fire while the session is locked, where every other binding is
+swallowed by the lock screen; use it for volume, brightness and media keys.
+Both need a key and the default `on: "press"` phase, so mouse buttons, wheel
+directions and taps are rejected.
+
+```ts
+COMPOSITOR.key.bind('volume-up', 'XF86AudioRaiseVolume', raiseVolume, {locked: true, repeat: true});
+```
+
+Inside the handler, `COMPOSITOR.key.isRepeat()` (`COMPOSITOR.key.is_repeat()`
+in Rust) is true when it runs for the held key's repeat and false for the
+press, so one binding can act on the press alone or treat repeats differently.
+Read it in the handler's synchronous part: after an `await` the handler has
+returned and it reads false.
+
+In Rust the same options go through `bind_with`:
+
+```rust
+COMPOSITOR.key.bind_with(
+    "volume-up",
+    "XF86AudioRaiseVolume",
+    KeyBindOptions::new().locked().repeat(),
+    || COMPOSITOR.process.spawn(Command::exec(["wpctl", "set-volume", "@DEFAULT_SINK@", "5%+"])),
+);
+```
+
+### Leaving the event to the client (`nonConsuming`)
+
+A binding takes its key or button: the focused client never sees it.
+`nonConsuming: true` runs the handler and still delivers the key or the button
+to the client it was meant for, so a config can watch a press without
+taking it, for example close a menu it shows on `Escape` while the window
+behind still gets `Escape`, or note left clicks:
+
+```ts
+COMPOSITOR.key.bind('dismiss-menu', 'Escape', () => menu.close(), {nonConsuming: true});
+COMPOSITOR.key.bind('note-click', 'MouseLeft', () => idle.reset(), {nonConsuming: true});
+```
+
+It applies to keys, on press or release, and to mouse buttons. A bare modifier
+tap and a wheel direction have no client event to leave and are rejected. In
+Rust it is `KeyBindOptions::new().non_consuming()`.
+
+Like every binding, it fires only when the modifiers held are exactly the
+shortcut's: `MouseLeft` hears clicks with no modifier held, not Shift+click or
+Ctrl+click, which need bindings of their own. A key reaches the client before
+the handler runs, a mouse button after it. While an `Auto` SSD `<Popup>` is
+open, `Escape` closes it before any binding sees the key, so an `Escape`
+binding does not run and the client does not get the key.
 
 ### Quit and reload
 
@@ -83,9 +187,58 @@ COMPOSITOR.key.bind('reload', 'Super+Ctrl+R', () => {
 ```
 
 The command talks to the running compositor over the socket named by
-`SHOJIWM_SOCKET`, which ShojiWM exports to everything it starts (and to the
-systemd/D-Bus activation environment). Without it, the socket is derived from
-`WAYLAND_DISPLAY`.
+`SHOJIWM_SOCKET`, which ShojiWM exports to everything it starts. It also exports
+the socket to the systemd/D-Bus activation environment in TTY sessions, or when
+nested publication is enabled with `SHOJI_PUBLISH_ACTIVATION_ENV=1`. Without it,
+the socket is derived from `WAYLAND_DISPLAY`.
+
+### Pressing keys from outside
+
+`shoji_wm --key <chord>` presses and releases a chord in the running
+compositor, as if it came from a keyboard: it reaches your key bindings, the
+built-in `Super+Shift+Q`/`Super+Shift+R`, and then the focused window. Chords
+use the binding syntax (`Super+Shift+Return`, `Ctrl+c`); the key is a keysym
+looked up on the active layout, and `code:<xkb keycode>` names a key by its
+code. A keysym that needs Shift on the layout gets Shift added. `--hold <ms>`
+keeps the chord down that long before releasing it, which is enough for key
+repeat.
+
+```sh
+shoji_wm --key Super+T
+shoji_wm --key XF86AudioRaiseVolume --hold 800
+printf 'key Super+T\n' | socat - UNIX-CONNECT:"$SHOJIWM_SOCKET"
+printf 'key XF86AudioRaiseVolume 800\n' | socat - UNIX-CONNECT:"$SHOJIWM_SOCKET"
+```
+
+### Virtual keyboards
+
+Tools like `wtype` use `zwp_virtual_keyboard_v1` and upload a keymap of their
+own. Their keys take the same path as a keyboard's: `wtype -M logo -k space -m
+logo` fires a `Super+space` binding, `wtype -k F13` a binding on `F13`, and
+text they type reaches the focused window with the keymap they sent, so
+characters missing from your layout still arrive. Bindings match the keysyms
+of that keymap, whatever keycodes the tool chose; a `code:<xkb keycode>`
+binding matches the key of your layout that carries the same keysym. While a
+virtual keyboard types, the focused window runs its keymap; your layout comes
+back with the next key from another keyboard or when the tool exits, and the
+layout reported to the config does not change.
+
+An input method such as fcitx5 grabs the keyboard and sends the keys it does
+not handle back through a virtual keyboard of its own. Those keys go straight
+to the focused window in your layout, without key bindings, since the key
+already passed them on its way to the input method.
+
+### Virtual pointers
+
+ShojiWM offers `zwlr_virtual_pointer_manager_v1` (version 2), so
+`wlrctl pointer move 100 0`, `wlrctl pointer click left` and remote desktop
+servers drive the pointer through the same path as a mouse: hot corners,
+pointer regions, input grabs and `bindWindowMoveModifier` all see it. A
+virtual pointer created for one output maps absolute motion onto that output.
+A scroll that names no `axis_source` and no `axis_discrete` reaches clients
+as a mouse wheel, one notch per 15 of scroll value. A scroll that names its
+source keeps it: `wlrctl pointer scroll` sends `finger`, so clients scroll it
+smoothly, as from a touchpad.
 
 ## Pointer
 

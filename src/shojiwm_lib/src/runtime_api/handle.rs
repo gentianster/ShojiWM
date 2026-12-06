@@ -6,13 +6,16 @@
 use std::collections::BTreeMap;
 
 use super::{
-    ConfigRuntime, DecorationRequest, EffectRequest, InputRequest, NullRuntime, ReloadPreparation,
-    RuntimeError, RuntimeEvent, RuntimeHost, RuntimeReply, RuntimeRequest, SchedulerTickRequest,
-    WindowRequest,
-    WorkspaceRequest,
+    ConfigRuntime, DecorationRequest, EffectRequest, GpuRequest, InputRequest, NullRuntime,
+    ReloadPreparation, RuntimeError, RuntimeEvent, RuntimeHost, RuntimeReply, RuntimeRequest,
+    SchedulerTickRequest, WindowRequest, WorkspaceRequest,
 };
 use crate::{
-    keyboard_layout::KeyboardLayoutSnapshot,
+    gpu::{GpuSnapshot, RenderGpuChoice},
+    keyboard_focus::KeyboardFocusSnapshot,
+    keyboard_layout::{KeyboardLayoutSnapshot, KeyboardLocksSnapshot},
+    lid_switch::LidSwitchSnapshot,
+    power::{PowerStateSnapshot, ResumeSnapshot},
     runtime_input::RuntimeInputDeviceSnapshot,
     runtime_workspace::RuntimeWorkspaceActivateRequestSnapshot,
     ssd::{
@@ -24,10 +27,10 @@ use crate::{
         LayerEffectEvaluationResult, PointerMoveEventSnapshot, PopupEffectEvaluationResult,
         StaticDecorationEvaluator, WaylandLayerSnapshot, WaylandOutputSnapshot,
         WaylandPopupSnapshot, WaylandWindowSnapshot, WindowActivateRequestEventSnapshot,
-        WindowDecorationDecisionSnapshot, WindowDecorationModeSnapshot,
-        WindowDecorationPolicyContextSnapshot, WindowFullscreenRequestEventSnapshot,
-        WindowMaximizeRequestEventSnapshot, WindowMinimizeRequestEventSnapshot,
-        WindowMoveEventSnapshot, WindowResizeEventSnapshot,
+        WindowDecorationClientSnapshot, WindowDecorationDecisionSnapshot,
+        WindowDecorationModeSnapshot, WindowDecorationPolicyContextSnapshot,
+        WindowFullscreenRequestEventSnapshot, WindowMaximizeRequestEventSnapshot,
+        WindowMinimizeRequestEventSnapshot, WindowMoveEventSnapshot, WindowResizeEventSnapshot,
     },
 };
 
@@ -40,6 +43,11 @@ pub struct RuntimeHandle {
     display_state: Option<BTreeMap<String, WaylandOutputSnapshot>>,
     input_state: Option<BTreeMap<String, RuntimeInputDeviceSnapshot>>,
     keyboard_layout: Option<KeyboardLayoutSnapshot>,
+    keyboard_locks: Option<KeyboardLocksSnapshot>,
+    lid_switch: Option<LidSwitchSnapshot>,
+    power_state: Option<PowerStateSnapshot>,
+    gpu_state: Option<Vec<GpuSnapshot>>,
+    keyboard_focus: Option<KeyboardFocusSnapshot>,
 }
 
 impl std::fmt::Debug for RuntimeHandle {
@@ -69,6 +77,11 @@ impl RuntimeHandle {
             display_state: None,
             input_state: None,
             keyboard_layout: None,
+            keyboard_locks: None,
+            lid_switch: None,
+            power_state: None,
+            gpu_state: None,
+            keyboard_focus: None,
         }
     }
 
@@ -138,12 +151,85 @@ impl RuntimeHandle {
         true
     }
 
+    /// Returns whether the lock keys differ from the last state sent.
+    pub fn sync_keyboard_locks(&mut self, locks: KeyboardLocksSnapshot) -> bool {
+        if self.keyboard_locks == Some(locks) {
+            return false;
+        }
+        self.keyboard_locks = Some(locks);
+        self.post(0.0, RuntimeEvent::KeyboardLocks(locks));
+        true
+    }
+
+    /// Returns whether the lid state differs from the last one sent.
+    pub fn sync_lid_switch(&mut self, lid: LidSwitchSnapshot) -> bool {
+        if self.lid_switch == Some(lid) {
+            return false;
+        }
+        self.lid_switch = Some(lid);
+        self.post(0.0, RuntimeEvent::LidSwitch(lid));
+        true
+    }
+
+    /// Returns whether the power state differs from the last one sent.
+    pub fn sync_power_state(&mut self, state: PowerStateSnapshot) -> bool {
+        if self.power_state.as_ref() == Some(&state) {
+            return false;
+        }
+        self.power_state = Some(state.clone());
+        self.post(0.0, RuntimeEvent::PowerState(state));
+        true
+    }
+
+    /// Returns whether the GPUs differ from the last ones sent.
+    pub fn sync_gpu_state(&mut self, gpus: &[GpuSnapshot]) -> bool {
+        if self.gpu_state.as_deref() == Some(gpus) {
+            return false;
+        }
+        self.gpu_state = Some(gpus.to_vec());
+        self.post(0.0, RuntimeEvent::GpuState(gpus.to_vec()));
+        true
+    }
+
+    /// The config's render GPU; [`RenderGpuChoice::Auto`] when it has no
+    /// opinion.
+    pub fn select_render_gpu(
+        &mut self,
+        gpus: &[GpuSnapshot],
+    ) -> Result<RenderGpuChoice, RuntimeError> {
+        match self.request(0.0, RuntimeRequest::Gpu(GpuRequest::SelectRender { gpus }))? {
+            RuntimeReply::RenderGpu(choice) => Ok(choice),
+            RuntimeReply::Unhandled | RuntimeReply::Done => Ok(RenderGpuChoice::Auto),
+            other => Err(mismatch("render gpu", &other)),
+        }
+    }
+
+    pub fn post_resume(&mut self, resume: ResumeSnapshot) {
+        self.post(0.0, RuntimeEvent::Resume(resume));
+    }
+
+    /// Returns whether the window that has the keyboard differs from the
+    /// last one sent.
+    pub fn sync_keyboard_focus(&mut self, focus: &KeyboardFocusSnapshot) -> bool {
+        if self.keyboard_focus.as_ref() == Some(focus) {
+            return false;
+        }
+        self.keyboard_focus = Some(focus.clone());
+        self.post(0.0, RuntimeEvent::KeyboardFocus(focus.clone()));
+        true
+    }
+
     /// Forget what was sent, so the next sync re-sends everything. Used after
     /// a reload, whose fresh config has not seen any state yet.
     pub fn reset_synced_state(&mut self) {
         self.display_state = None;
         self.input_state = None;
         self.keyboard_layout = None;
+        self.keyboard_locks = None;
+        self.lid_switch = None;
+        self.power_state = None;
+        self.gpu_state = None;
+        self.keyboard_focus = None;
     }
 
     pub fn evaluate_window(
@@ -188,6 +274,20 @@ impl RuntimeHandle {
                 mode: WindowDecorationModeSnapshot::Server,
             }),
             other => Err(mismatch("decoration policy", &other)),
+        }
+    }
+
+    /// The legacy KDE decoration manager's default mode for `client`; CSD
+    /// unless the config chooses.
+    pub fn kde_default_decoration_mode(
+        &mut self,
+        client: &WindowDecorationClientSnapshot,
+    ) -> Result<WindowDecorationModeSnapshot, RuntimeError> {
+        let request = RuntimeRequest::Decoration(DecorationRequest::KdeDefaultMode { client });
+        match self.request(0.0, request)? {
+            RuntimeReply::DecorationPolicy(decision) => Ok(decision.mode),
+            RuntimeReply::Unhandled => Ok(WindowDecorationModeSnapshot::Client),
+            other => Err(mismatch("kde default decoration mode", &other)),
         }
     }
 
@@ -435,6 +535,14 @@ impl RuntimeHandle {
         self.post(now_ms as f64, RuntimeEvent::GestureSwipe(event));
     }
 
+    pub fn gesture_pinch_async(
+        &mut self,
+        event: crate::ssd::GesturePinchEventSnapshot,
+        now_ms: u64,
+    ) {
+        self.post(now_ms as f64, RuntimeEvent::GesturePinch(event));
+    }
+
     pub fn pointer_region(
         &mut self,
         event: &crate::runtime_pointer_region::PointerRegionEventSnapshot,
@@ -457,7 +565,11 @@ impl RuntimeHandle {
         event: &crate::runtime_input_grab::InputGrabEventSnapshot,
         now_ms: u64,
     ) -> Result<DecorationPointerMoveAsyncInvocation, RuntimeError> {
-        self.pointer_hook_reply("input grab", now_ms, InputRequest::InputGrab { grab_id, event })
+        self.pointer_hook_reply(
+            "input grab",
+            now_ms,
+            InputRequest::InputGrab { grab_id, event },
+        )
     }
 
     pub fn background_effect_config(

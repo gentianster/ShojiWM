@@ -1,6 +1,7 @@
 mod compositor;
+mod fractional_scale;
 mod layer_shell;
-mod xdg_shell;
+pub(crate) mod xdg_shell;
 mod xwayland;
 
 //
@@ -106,6 +107,8 @@ impl SeatHandler for ShojiWM {
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let previous_owner = self.window_keyboard_focus_owner.clone();
         self.sync_window_keyboard_focus_from_surface(focused);
+        self.sync_pointer_constraint_with_keyboard_focus(focused);
+        self.keyboard_focus_moved(focused);
 
         // The TS runtime only observes focus through `isFocused` snapshot
         // diffs taken when a window is re-evaluated. A window that is skipped
@@ -212,6 +215,13 @@ impl PointerConstraintsHandler for ShojiWM {
         if pointer.current_focus().as_ref() != Some(surface) {
             return;
         }
+        let keyboard_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        if !crate::input::surface_has_keyboard_focus(surface, keyboard_focus.as_ref()) {
+            return;
+        }
         let Some((focused_surface, surface_origin)) = self.pointer_contents.surface.as_ref() else {
             return;
         };
@@ -292,34 +302,56 @@ impl SessionLockHandler for ShojiWM {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        self.end_runtime_input_grab(Some("sessionLock"));
-        crate::backend::overlay::close_all("Session locked");
-        self.output_overlays.clear();
-        self.session_lock_active = true;
-        for targets in self.composition_targets.values_mut() {
-            targets.clear_presentation();
+        // Only one client holds the lock: a second locker would be able to
+        // unlock it again (ext-session-lock-v1 says to refuse it). Dropping
+        // `confirmation` answers `finished`. A locker that died leaves the
+        // session locked, and a new one may take over.
+        if self
+            .session_locker
+            .as_ref()
+            .is_some_and(|locker| locker.is_alive())
+        {
+            tracing::warn!("refused a session lock: another client holds the lock");
+            return;
         }
-        self.layer_shell_on_demand_focus = None;
-        // Park the focus owner rather than dropping it: `unlock` restores it.
-        // Taken directly instead of through
-        // `set_window_keyboard_focus_target_surface` so the lock is not
-        // recorded as a focus change in `previous_window_keyboard_focus_owner`.
-        self.session_lock_focus_owner = self.window_keyboard_focus_owner.take();
-        self.window_keyboard_focus = None;
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            self.publish_xwayland_positions();
-            keyboard.set_focus(
-                self,
-                Option::<WlSurface>::None,
-                SERIAL_COUNTER.next_serial(),
-            );
+        // Already locked when a locker died, or when the session started
+        // locked: the session is hidden and focus parked already, and parking
+        // again would lose the owner `unlock` restores.
+        if !self.session_lock_active {
+            self.end_runtime_input_grab(Some("sessionLock"));
+            crate::backend::overlay::close_all("Session locked");
+            self.output_overlays.clear();
+            self.set_session_lock_active(true);
+            for targets in self.composition_targets.values_mut() {
+                targets.clear_presentation();
+            }
+            self.layer_shell_on_demand_focus = None;
+            // Park the focus owner rather than dropping it: `unlock` restores it.
+            // Taken directly instead of through
+            // `set_window_keyboard_focus_target_surface` so the lock is not
+            // recorded as a focus change in `previous_window_keyboard_focus_owner`.
+            self.session_lock_focus_owner = self.window_keyboard_focus_owner.take();
+            self.window_keyboard_focus = None;
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                self.publish_xwayland_positions();
+                keyboard.set_focus(
+                    self,
+                    Option::<WlSurface>::None,
+                    SERIAL_COUNTER.next_serial(),
+                );
+            }
+            self.sync_keyboard_focus();
         }
+        self.session_lock_surfaces
+            .retain(|_, surface| surface.alive());
+        self.session_locker = Some(confirmation.ext_session_lock().clone());
         confirmation.lock();
         self.schedule_redraw();
     }
 
     fn unlock(&mut self) {
-        self.session_lock_active = false;
+        self.set_session_lock_active(false);
+        self.session_locker = None;
         self.session_lock_surfaces.clear();
         self.pointer_contents = crate::state::PointerContents::default();
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -342,7 +374,7 @@ impl SessionLockHandler for ShojiWM {
         // and would otherwise pick the window used before the locked one
         // (issue #92).
         let parked_owner = self.session_lock_focus_owner.take();
-        if self.window_keyboard_focus.is_none() {
+        if self.window_keyboard_focus.is_none() && !self.window_keyboard_focus_released {
             let restored = parked_owner
                 .filter(|root| smithay::utils::IsAlive::alive(root))
                 .and_then(|root| self.window_for_root_surface(&root).cloned())
@@ -356,6 +388,18 @@ impl SessionLockHandler for ShojiWM {
     }
 
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
+        // A client whose lock was refused can still create lock surfaces;
+        // they must not replace the lock screen of the client holding it.
+        let holder = self
+            .session_locker
+            .as_ref()
+            .and_then(|locker| locker.client());
+        if holder.is_none() || holder != surface.wl_surface().client() {
+            tracing::warn!(
+                "ignored a lock surface from a client that does not hold the session lock"
+            );
+            return;
+        }
         let Some(output) = self.output_for_lock_resource(&surface, &output) else {
             tracing::warn!("session lock surface could not be matched to an output");
             return;
@@ -570,10 +614,15 @@ impl crate::protocols::hyprland_toplevel_export::HyprlandToplevelExportHandler f
     ) -> Option<smithay::utils::Size<i32, smithay::utils::Buffer>> {
         use crate::wlr_foreign_toplevel::WlrForeignToplevelManagerHandler;
         let window = self.wlr_foreign_toplevel_window(handle)?;
-        crate::backend::image_copy_capture_render::compute_desired_buffer_size(
-            &self.space,
-            &window,
-        )
+        crate::backend::image_copy_capture_render::compute_desired_buffer_size(&self.space, &window)
+    }
+
+    fn hyprland_toplevel_export_handle_for_window_id(
+        &self,
+        window_id: &str,
+    ) -> Option<crate::wlr_foreign_toplevel::WlrForeignToplevelHandle> {
+        self.wlr_foreign_toplevel_manager_state
+            .handle_for_window_id(window_id)
     }
 
     fn hyprland_toplevel_export_queued(&mut self) {
@@ -693,130 +742,52 @@ impl FractionalScaleHandler for ShojiWM {
                 while let Some(parent) = smithay::wayland::compositor::get_parent(&focused_root) {
                     focused_root = parent;
                 }
-
-                self.space
-                    .elements()
-                    .find(|window| {
-                        window
-                            .toplevel()
-                            .is_some_and(|toplevel| toplevel.wl_surface() == &focused_root)
-                            || window
-                                .x11_surface()
-                                .and_then(|x11| x11.wl_surface())
-                                .as_ref()
-                                == Some(&focused_root)
-                    })
-                    .cloned()
-                    .and_then(|window| self.space.outputs_for_element(&window).first().cloned())
-                    .or_else(|| {
-                        self.space.outputs().find_map(|output| {
-                            let map = layer_map_for_output(output);
-                            let found = map
-                                .layer_for_surface(&focused_root, WindowSurfaceType::TOPLEVEL)
-                                .is_some();
-                            drop(map);
-                            found.then(|| output.clone())
-                        })
-                    })
+                self.output_of_root_surface(&focused_root)
             });
 
-        smithay::wayland::compositor::with_states(&surface, |states| {
-            let primary_scanout_output =
-                smithay::desktop::utils::surface_primary_scanout_output(&surface, states)
-                    .or_else(|| {
-                        if root != surface {
-                            smithay::wayland::compositor::with_states(&root, |states| {
-                                smithay::desktop::utils::surface_primary_scanout_output(
-                                    &root, states,
-                                )
-                                .or_else(|| {
-                                    self.space
-                                        .elements()
-                                        .find(|window| {
-                                            window.toplevel().is_some_and(|toplevel| {
-                                                toplevel.wl_surface() == &root
-                                            })
-                                        })
-                                        .cloned()
-                                        .and_then(|window| {
-                                            self.space.outputs_for_element(&window).first().cloned()
-                                        })
-                                        .or_else(|| {
-                                            self.space.outputs().find_map(|output| {
-                                                let map = layer_map_for_output(output);
-                                                let found = map
-                                                    .layer_for_surface(
-                                                        &root,
-                                                        WindowSurfaceType::TOPLEVEL,
-                                                    )
-                                                    .is_some();
-                                                drop(map);
-                                                found.then(|| output.clone())
-                                            })
-                                        })
-                                })
-                            })
-                        } else {
-                            self.space
-                                .elements()
-                                .find(|window| {
-                                    window
-                                        .toplevel()
-                                        .is_some_and(|toplevel| toplevel.wl_surface() == &root)
-                                })
-                                .cloned()
-                                .and_then(|window| {
-                                    self.space.outputs_for_element(&window).first().cloned()
-                                })
-                                .or_else(|| {
-                                    self.space.outputs().find_map(|output| {
-                                        let map = layer_map_for_output(output);
-                                        let found = map
-                                            .layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)
-                                            .is_some();
-                                        drop(map);
-                                        found.then(|| output.clone())
-                                    })
-                                })
-                        }
-                    })
-                    .or_else(|| {
-                        popup_root.as_ref().and_then(|popup_root| {
-                            self.space
-                                .elements()
-                                .find(|window| {
-                                    window
-                                        .toplevel()
-                                        .is_some_and(|toplevel| toplevel.wl_surface() == popup_root)
-                                })
-                                .cloned()
-                                .and_then(|window| {
-                                    self.space.outputs_for_element(&window).first().cloned()
-                                })
-                                .or_else(|| {
-                                    self.space.outputs().find_map(|output| {
-                                        let map = layer_map_for_output(output);
-                                        let found = map
-                                            .layer_for_surface(
-                                                popup_root,
-                                                WindowSurfaceType::TOPLEVEL,
-                                            )
-                                            .is_some();
-                                        drop(map);
-                                        found.then(|| output.clone())
-                                    })
-                                })
-                        })
-                    })
-                    .or_else(|| focused_output.clone())
-                    .or_else(|| self.space.outputs().next().cloned());
-
-            if let Some(output) = primary_scanout_output {
+        let output = fractional_scale::preferred_output(
+            &surface,
+            &root,
+            popup_root.as_ref(),
+            |root| self.output_of_root_surface(root),
+            || focused_output.or_else(|| self.space.outputs().next().cloned()),
+        );
+        if let Some(output) = output {
+            smithay::wayland::compositor::with_states(&surface, |states| {
                 with_fractional_scale(states, |fractional_scale| {
                     fractional_scale.set_preferred_scale(output.current_scale().fractional_scale());
                 });
-            }
-        });
+            });
+        }
+    }
+}
+
+impl ShojiWM {
+    /// The output a window or layer surface with this root surface is on.
+    fn output_of_root_surface(&self, root: &WlSurface) -> Option<Output> {
+        self.space
+            .elements()
+            .find(|window| {
+                window
+                    .toplevel()
+                    .is_some_and(|toplevel| toplevel.wl_surface() == root)
+                    || window
+                        .x11_surface()
+                        .and_then(|x11| x11.wl_surface())
+                        .as_ref()
+                        == Some(root)
+            })
+            .and_then(|window| self.space.outputs_for_element(window).first().cloned())
+            .or_else(|| {
+                self.space.outputs().find_map(|output| {
+                    let map = layer_map_for_output(output);
+                    let found = map
+                        .layer_for_surface(root, WindowSurfaceType::TOPLEVEL)
+                        .is_some();
+                    drop(map);
+                    found.then(|| output.clone())
+                })
+            })
     }
 }
 
@@ -1108,12 +1079,20 @@ impl DataControlHandler for ShojiWM {
     }
 }
 
+impl smithay::wayland::selection::ext_data_control::DataControlHandler for ShojiWM {
+    fn data_control_state(
+        &mut self,
+    ) -> &mut smithay::wayland::selection::ext_data_control::DataControlState {
+        &mut self.ext_data_control_state
+    }
+}
+
 //
 // Wl Output & Xdg Output
 //
 
 impl OutputHandler for ShojiWM {
-    fn output_bound(&mut self, _output: Output, _wl_output: WlOutput) {
+    fn output_bound(&mut self, output: Output, wl_output: WlOutput) {
         // ext-workspace may be bound before wl_output. Refresh group/output
         // associations whenever a client creates a wl_output resource so that
         // the matching group receives output_enter regardless of bind order.
@@ -1121,6 +1100,8 @@ impl OutputHandler for ShojiWM {
         let outputs = self.space.outputs().cloned().collect::<Vec<_>>();
         self.ext_workspace_manager_state
             .refresh_outputs(&dh, &outputs);
+        // The same holds for wlr-foreign-toplevel's output_enter.
+        self.wlr_foreign_toplevel_output_bound(&output, &wl_output);
     }
 }
 
@@ -1185,7 +1166,9 @@ impl crate::protocols::color_management::ColorManagementHandler for ShojiWM {
         output
             .and_then(|output| self.output_color.get(output.name().as_str()))
             .filter(|color| matches!(color.mode, crate::color::OutputColorMode::Hdr10 { .. }))
-            .map_or(crate::color::ImageDescription::SRGB, |color| color.description)
+            .map_or(crate::color::ImageDescription::SRGB, |color| {
+                color.description
+            })
     }
 
     fn defer_image_description_info(
@@ -1199,10 +1182,7 @@ impl crate::protocols::color_management::ColorManagementHandler for ShojiWM {
         // write the object's data through a freed pointer; issue #1). If
         // the client is gone by the time this runs, the sends are no-ops.
         self.loop_handle.insert_idle(move |_state| {
-            crate::protocols::color_management::send_information(
-                &info,
-                &description,
-            );
+            crate::protocols::color_management::send_information(&info, &description);
         });
     }
 }
@@ -1211,6 +1191,29 @@ crate::delegate_screencopy!(ShojiWM);
 crate::delegate_hyprland_toplevel_export!(ShojiWM);
 crate::delegate_tearing_control!(ShojiWM);
 crate::delegate_output_power!(ShojiWM);
+crate::delegate_gamma_control!(ShojiWM);
+crate::delegate_virtual_pointer!(ShojiWM);
+crate::delegate_virtual_keyboard!(ShojiWM);
+
+impl crate::protocols::virtual_pointer::VirtualPointerHandler for ShojiWM {
+    fn virtual_pointer_input(
+        &mut self,
+        event: smithay::backend::input::InputEvent<crate::virtual_input::VirtualInput>,
+    ) {
+        self.process_input_event(event);
+    }
+
+    fn virtual_pointer_layout(&self) -> Option<Rectangle<i32, Logical>> {
+        self.output_layout_bounds()
+    }
+
+    fn virtual_pointer_output_geometry(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Option<Rectangle<i32, Logical>> {
+        self.space.output_geometry(output)
+    }
+}
 crate::delegate_color_management!(ShojiWM);
 crate::delegate_wlr_foreign_toplevel!(ShojiWM);
 crate::workspace_manager::delegate_ext_workspace_manager!(ShojiWM);

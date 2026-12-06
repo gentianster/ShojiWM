@@ -1,4 +1,6 @@
 /// <reference path="./runtime-globals.d.ts" />
+export { configureLockBackground, installSessionLockBridge } from "./session-lock";
+export type { LockBackgroundSelection } from "./session-lock";
 import type {
   CompositionRenderable,
   AppIconProps,
@@ -68,6 +70,21 @@ import type {
   OutputMode,
   OutputPower,
   OutputPowerOptions,
+  HeadlessOutputOptions,
+  HeadlessOutputSize,
+  LogindLidActions,
+  PowerAction,
+  PowerController,
+  PowerState,
+  GpuChangeListener,
+  GpuController,
+  GpuInfo,
+  GpuVendor,
+  RenderGpuResolver,
+  PowerStateListener,
+  PowerTakeOverOptions,
+  ResumeEvent,
+  ResumeListener,
   OutputPositionPreference,
   OutputResolutionPreference,
   OutputStateSnapshot,
@@ -78,6 +95,8 @@ import type {
   WorkspaceConfigEntry,
   WorkspaceConfigureFactory,
   WorkspaceController,
+  WorkspaceCreateEvent,
+  WorkspaceMoveWindowEvent,
   WorkspaceGroupConfig,
   EnvController,
   EnvUpdateOperation,
@@ -209,8 +228,11 @@ import {
 } from "./pointer";
 import { INPUT_CONTROLLER, installInputDeviceChangeEmitter } from "./input";
 import { OUTPUT_CONTROLLER, installOutputChangeEmitter } from "./output";
+import { POWER_CONTROLLER } from "./power";
+import { GPU_CONTROLLER } from "./gpu";
 import { WORKSPACE_CONTROLLER } from "./workspace";
 import { DEBUG_CONTROLLER, takePendingDebugConfig } from "./debug";
+import { SESSION_CONTROLLER } from "./session";
 import { ENV_CONTROLLER, drainPendingEnvUpdates } from "./env";
 import { CURSOR_CONTROLLER, takePendingCursorConfig } from "./cursor";
 import { DND_CONTROLLER } from "./dnd";
@@ -390,6 +412,10 @@ export {
   type InputDeviceChangeListener,
   type KeyboardLayoutChangeEvent,
   type KeyboardLayoutChangeListener,
+  type LidSwitchEvent,
+  type LidSwitchListener,
+  type KeyboardFocusChangeEvent,
+  type KeyboardFocusChangeListener,
   type PointerMoveEvent,
   type PointerMovePoint,
   type PointerRegionEvent,
@@ -415,6 +441,8 @@ export {
   type WindowStartCloseListener,
 } from "./events";
 export { createReactiveWindow } from "./reactive-window";
+export { POWER_CONTROLLER, emitPowerState, emitResume } from "./power";
+export { GPU_CONTROLLER, emitGpuState, resolveRenderGpu } from "./gpu";
 export { createReactiveLayer } from "./reactive-layer";
 export {
   OUTPUT_CONTROLLER,
@@ -430,13 +458,16 @@ export {
   commitWorkspaceConfigurationRegistration,
   emitWorkspaceActivate,
   takePendingWorkspaceConfig,
+  type WorkspaceConfigPayload,
 } from "./workspace";
 export { LAYER_CONTROLLER, updateLayerSnapshots } from "./layer";
 export {
   WINDOW_DECORATION_CONTROLLER,
+  resolveKdeDefaultDecorationMode,
   resolveWindowDecorationDecision,
 } from "./window-decoration";
 export { DEBUG_CONTROLLER, takePendingDebugConfig } from "./debug";
+export { SESSION_CONTROLLER, sessionStartLocked } from "./session";
 export { ENV_CONTROLLER, drainPendingEnvUpdates } from "./env";
 export {
   CURSOR_CONTROLLER,
@@ -447,6 +478,7 @@ export {
   KEY_BINDING_CONTROLLER,
   beginKeyBindingRegistration,
   commitKeyBindingRegistration,
+  installKeyBridge,
   invokeKeyBinding,
   takePendingKeyBindingConfig,
 } from "./key";
@@ -670,6 +702,8 @@ export type {
   LayerEffectRegion,
   OutputConfigEntry,
   OutputHdrConfig,
+  HdrCapabilitiesInfo,
+  HdrStateInfo,
   OutputConfigureContext,
   OutputConfigureFactory,
   OutputController,
@@ -677,6 +711,21 @@ export type {
   OutputMode,
   OutputPower,
   OutputPowerOptions,
+  HeadlessOutputOptions,
+  HeadlessOutputSize,
+  LogindLidActions,
+  PowerAction,
+  PowerController,
+  PowerState,
+  GpuChangeListener,
+  GpuController,
+  GpuInfo,
+  GpuVendor,
+  RenderGpuResolver,
+  PowerStateListener,
+  PowerTakeOverOptions,
+  ResumeEvent,
+  ResumeListener,
   OutputPositionPreference,
   OutputResolutionPreference,
   OutputStateSnapshot,
@@ -702,6 +751,7 @@ export type {
   PaintShaderHandle,
   PaintOutsets,
   BoxShadowValue,
+  TextShadowValue,
   UnitStageHandle,
   WindowEffectAssignment,
   WindowEffectHandle,
@@ -730,6 +780,8 @@ export type {
   SurfacePolicyTarget,
   CompositorWindowController,
   CompositorWindowDecorationController,
+  KdeDefaultDecorationResolver,
+  WindowDecorationClient,
   WindowDecorationContext,
   WindowDecorationDecision,
   WindowDecorationMode,
@@ -749,6 +801,7 @@ export type {
   WaylandWindow,
   PlasmaSurfaceRole,
   PlasmaSurfaceState,
+  WindowContentType,
   LayerPosition,
   ReactiveWaylandLayer,
   ReactiveWaylandLayerHandle,
@@ -779,6 +832,7 @@ export type {
   CursorPosition,
   CursorPositionTarget,
   CursorKind,
+  CursorTransform,
   HotCorner,
   HotCornerOptions,
   InputAccelProfile,
@@ -1162,11 +1216,14 @@ function createCompositorDefinition(): CompositorDefinition {
     },
     rendering: {},
     output: OUTPUT_CONTROLLER,
+    power: POWER_CONTROLLER,
+    gpu: GPU_CONTROLLER,
     workspace: WORKSPACE_CONTROLLER,
     env: ENV_CONTROLLER,
     process: PROCESS_CONTROLLER,
     key: KEY_BINDING_CONTROLLER,
     pointer: POINTER_CONTROLLER,
+    session: SESSION_CONTROLLER,
     input: INPUT_CONTROLLER,
     cursor: CURSOR_CONTROLLER,
     dnd: DND_CONTROLLER,

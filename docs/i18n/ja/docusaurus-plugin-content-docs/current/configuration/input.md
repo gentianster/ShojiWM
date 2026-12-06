@@ -62,6 +62,59 @@ input.global = {
 };
 ```
 
+## ノートパソコンの蓋
+
+`COMPOSITOR.event.onLidSwitch` は蓋の開閉を通知します。蓋を閉じている間だけ
+内蔵パネルを消す設定は次のとおりです。
+
+```ts
+COMPOSITOR.event.onLidSwitch(({closed}) => {
+  COMPOSITOR.output.setPower(closed ? 'off' : 'on', {output: 'eDP-1'});
+});
+```
+
+通知はスケジューラーのティックで届きます。有効化や再読み込みの後の最初のティックで
+現在の状態を、その後は変化のたびに通知します。蓋のスイッチが一度も報告していない間は
+何も通知しないので、蓋のない機械ではこのイベントは来ません。二つのティックの間に
+閉じて開いた場合はまとめられます。登録すると購読解除の関数が返ります。Rust の設定では
+`COMPOSITOR.event.on_lid_switch(|lid| ...)` がすぐに呼ばれ、
+`COMPOSITOR.input.lid_switch()` が最後の状態を持つシグナルです（最初の報告までは `None`）。
+
+`initial` は、そのイベントが蓋の動きではなく、もともとの状態を伝えているときに `true` です。
+スイッチが立ち上がったとき（起動時や別の VT から戻ったとき）に報告した状態や、
+リロード後の設定が最初に受け取る状態がこれに当たります。ノートパソコンによっては、
+蓋が開いていてもこの形で「閉じている」と報告するので、動作のきっかけには
+`initial: false` のイベントだけを使ってください。
+
+このイベントは蓋の状態を知らせるだけです。systemd-logind は `logind.conf` のとおりに
+蓋に反応してサスペンドし、その順序は設定とは無関係です。蓋の動作を設定で決めるには、
+蓋を logind から引き受けます。[電源と蓋](power.md)を参照してください。
+
+## キーボードを持つウィンドウ
+
+`COMPOSITOR.event.onKeyboardFocusChange` は、キーの送り先のウィンドウ（ウィンドウ
+自身のサーフェスまたはそのポップアップ経由）を通知します。レイヤーサーフェス、ロック画面、
+または何もキーボードを持たない間は `windowId: undefined` です。パネルがキーボードを
+借りている間もウィンドウは `isFocused` のままですが、このイベントは実際にキーを
+受け取る先を示します。
+
+```ts
+import { createIpcServer } from 'shoji_wm/ipc';
+
+const ipc = createIpcServer();
+COMPOSITOR.event.onKeyboardFocusChange(({windowId}) => {
+  ipc.broadcast('keyboard-focus', windowId ?? null);
+});
+```
+
+通知はスケジューラーのティックで届きます。有効化や再読み込みの後の最初のティックで
+現在のウィンドウを、その後は移動のたびに通知し、二つのティックの間の移動はまとめられます。
+Rust の設定では `COMPOSITOR.event.on_keyboard_focus_change(|focus| ...)` で、
+`COMPOSITOR.input.keyboard_focus()` が最後の通知を持つシグナルです（`focus.window_id`）。
+Rust ではこの通知に、キーボードの宛先であるウィンドウ（`is_focused` が真のウィンドウ）も
+含まれます（`focus.focused_window_id`）。ウィンドウ自身のシグナルは次のフレームで変わりますが、
+こちらはその時点の値です。Rust のリスナーは、このウィンドウだけが変わったときにも呼ばれます。
+
 ## ポインター（マウス）設定
 
 `pointer` — `InputDeviceConfig.pointer` オブジェクト。

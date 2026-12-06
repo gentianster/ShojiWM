@@ -64,13 +64,49 @@ COMPOSITOR.window.composition = (window) => (
 | `isResizable`     | `boolean`                 | クライアントがインタラクティブリサイズを許可      |
 | `isTransient`     | `boolean`                 | 別ウィンドウの子（ダイアログ）                    |
 | `parentId`        | `string \| undefined`     | トランジェントの場合の親ウィンドウ id             |
+| `foreignToplevelId` | `string \| undefined` | マップ後の `ext-foreign-toplevel-list-v1` 識別子 |
+| `tag` | `string \| undefined` | クライアントが `xdg-toplevel-tag-v1` で付けたタグ（`"settings"` など） |
+| `contentType` | `"photo" \| "video" \| "game" \| undefined` | クライアントが `wp-content-type-v1` で示した表示内容 |
 | `sizeConstraints` | `WindowSizeConstraints`   | クライアントの最小／最大サイズ                    |
 | `interaction`     | スナップショット          | 現在のポインター／ドラッグの状態                  |
 
-非リアクティブなヘルパー: `id`（安定した文字列）、`position` / `rect`（現在の論理
+非リアクティブなヘルパー: `id`（安定した文字列）、`pid`（後述）、`position` / `rect`（現在の論理
 ジオメトリ）、`state`（ウィンドウごとのストア。[状態とシグナル](./state-and-signals.md)
 を参照）、`transform`（GPU トランスフォーム）、`animation`
 （[アニメーション](./animations.md) を参照）。
+
+`id` は ShojiWM 独自のもので、タスクバーや画面キャプチャのクライアントが見る識別子では
+ありません。それらは `ext-foreign-toplevel-list-v1` の `identifier`（
+`ext-image-capture-source-v1` もこれでキャプチャ対象を指定します）でウィンドウを
+区別し、`foreignToplevelId` はその値です。これで config からクライアントに対象の
+ウィンドウを伝えられます。Rust の config では `window.foreign_toplevel_id()` です。
+
+種類の違うウィンドウを持つプログラムは、`xdg-toplevel-tag-v1` でそれぞれにタグを
+付けられます（`"main window"`、`"settings"`、オーバーレイなど）。タグは翻訳されず
+再起動後も変わらないので、あるプログラムの設定ウィンドウだけをフロートにするなど、
+`appId` だけでは書けないウィンドウルールに使えます。クライアントが設定するまでは
+`undefined` で、後の変更にも追従します。Rust の config では `window.tag()` です。
+
+`pid` はウィンドウのクライアントのプロセス ID で、Wayland ソケットの資格情報から
+読み取ります。不明なら `undefined` です。レイヤーサーフェスも同じ `pid` を持ちます
+（レイヤーのスナップショットや `onCreateLayer` の `layer.pid`）。Rust の config では
+`window.pid()` と、レイヤーのスナップショットの `pid` フィールドです。
+
+- X11 ウィンドウには通常ありません。xwayland-satellite 経由で届き、ブリッジの
+  プロセスはウィンドウのプロセスではないためです。ShojiWM が Xwayland を自分で
+  起動するフォールバック時だけ、X11 ウィンドウにも `_NET_WM_PID` から `pid` が
+  付きます。この値は X11 クライアントが自分で書き込むので、誤っていたり別ホストの
+  プロセスを指していたりすることがあります。
+- `pid` は接続してきたプロセスで、config が起動したプロセスと一致するとは
+  限りません。`exec` しないシェル、ランチャー、子プロセスからウィンドウを開く
+  プログラムでは別の pid になるので、起動したものとウィンドウを対応付けるには
+  親プロセスをたどる必要があることがあります。
+
+クライアントは `wp-content-type-v1` でサーフェスの表示内容（`"photo"`、`"video"`、
+`"game"`）を示せます。`contentType` はウィンドウのメインサーフェスのその値で、
+クライアントが何も示していなければ `undefined` です。クライアントの次のコミットで
+変わるので、ゲームにフォーカスがある間だけ出力の設定を変えるといった config が
+書けます。Rust の config では `window.content_type()`（`WindowContentType`）です。
 
 ### クライアント側／サーバー側装飾
 
@@ -122,11 +158,10 @@ COMPOSITOR.window.composition = (window) => {
 resolver は装飾オブジェクトの作成、クライアント要求の変更、関連メタデータの変更、
 TS config のリロード時に同期的に実行されます。`context` の内容は次の通りです。
 
-旧 KDE decoration manager のグローバル初期値は、ウィンドウ単位のメタデータより先に
-送られるため、CSD に設定されています。最初の装飾要求時点では app id が空の場合があるので、
-上の例のように app id が空の間は CSD の初期値を維持し、メタデータ到着後にアプリごとの
-最終方針を適用してください。早い段階で SSD を返すと、Firefox や Chromium が簡素な
-ウィンドウ枠を構築し、後から CSD を返しても完全には作り直さないことがあります。resolver は
+最初の装飾要求時点では app id が空の場合があるので、上の例のように app id が空の間は
+CSD の初期値を維持し、メタデータ到着後にアプリごとの最終方針を適用してください。早い段階で
+SSD を返すと、一部のバージョンの Firefox や Chromium が簡素なウィンドウ枠を構築し、
+後から CSD を返しても完全には作り直さないことがあります。resolver は
 副作用なしである必要があり、この中で `focus()` などのウィンドウ操作を呼ぶとエラーになります。
 
 | プロパティ         | 意味                                                                        |
@@ -150,6 +185,29 @@ TS config のリロード時に同期的に実行されます。`context` の内
 `protocol: 'xwayland'` として確認できますが、これらの Wayland 装飾プロトコルでは
 ネゴシエーションされません。
 
+#### GTK 3 アプリ
+
+Thunar などの GTK 3 アプリは xdg-decoration を使いません。接続時に旧 KDE decoration
+manager が送る既定モードだけを見て、起動時に一度だけ自前のタイトルバーを描くか決め、
+その後 `configure` がウィンドウごとに返す値は無視します。`server` を強制しても、
+タイトルバーが二重になるだけです。この既定モードは `kdeDefaultMode` で選びます。
+
+```ts
+COMPOSITOR.window.decoration.kdeDefaultMode((client) => "server");
+```
+
+resolver はクライアントの接続時に一度だけ、ウィンドウができる前に呼ばれるので、
+ウィンドウではなくプロセスの情報を受け取ります。`pid`、`executable`（`/proc/<pid>/exe`。
+例: `/usr/bin/thunar`）、`command`（引数の配列）です。変更はその後に起動したアプリから
+反映されます。resolver を登録しない場合の既定は `client` で、GTK 3 のタイトルバーは
+すべて残ります。
+
+Firefox や GTK のヘッダーバーを使うアプリのように、いずれにせよ自前でタイトルバーを
+描くアプリは、既定が `server` でも CSD を要求します。`configure` では
+`context.clientPreference` を尊重し続けてください。Firefox に `server` を強制すると
+CSD を何度も要求し直し（このループはかつて Firefox の CPU を張り付かせました。下記参照）、
+タイトルバーも二重になります。
+
 旧 KDE プロトコルでは、クライアントとコンポジターの再交渉ループを防ぐため、ShojiWM は
 同じackの繰り返しを抑止します。同じ要求が8回到着すると、そのループについて一度だけ
 警告を通常ログへ記録します。要求ごとに警告を出し続けることはありません。XDG decoration
@@ -164,6 +222,8 @@ TS config のリロード時に同期的に実行されます。`context` の内
 | `minimize()`                      | 最小化                                             |
 | `fullscreen()` / `unfullscreen()` | フルスクリーンの切り替え                           |
 | `focus()`                         | キーボードフォーカスを与え前面に出す               |
+| `unfocus()`                       | キーボードフォーカスを外し、どのウィンドウにも渡さない |
+| `focusOnRequest()`                | ユーザーが選んだウィンドウへの、入力イベントの外（ソケット経由の要求、タイマー、`await` の後）からの `focus()`。先に開いたことを理由に拒否されない |
 | `scheduleAnimation(options)`      | マネージドウィンドウのジオメトリをアニメーション   |
 | `cancelAnimation(channel?)`       | 実行中のアニメーションをキャンセル                 |
 | `setCloseAnimationDuration(ms)`   | 閉じるアニメーションに合わせてサーフェス破棄を遅延 |
@@ -188,9 +248,28 @@ TS config のリロード時に同期的に実行されます。`context` の内
 | `opacity`        | `number`                 | `0.0`〜`1.0`                                                               |
 | `transform`      | `ManagedWindowTransform` | 追加の GPU トランスフォーム                                                |
 | `allowTearing`   | `boolean`                | フルスクリーン＋ダイレクトスキャンアウト時のテアリングを許可（ゲーム向け） |
+| `confinePointer` | `boolean`                | フォーカス中はポインターをウィンドウ内に留める |
 
 すべての prop はリアクティブなレイアウトのためにシグナルを受け付けます。`rect`・
 `zIndex` などは通常、あなたのウィンドウマネージャのロジックが駆動します。
+
+`opacity` は、クライアントが `wp_alpha_modifier_v1` で自分のサーフェスに設定した
+アルファと掛け合わされます。`opacity` 0.5 のウィンドウで、クライアントがサーフェスを
+0.5 までフェードすると、そのサーフェスは 0.25 で表示されます。レイヤーシェルの
+サーフェス、ポップアップ、サブサーフェス、そしてそれらから作られるスナップショット、
+エフェクト、ブラーの背景でも同じです。
+
+`confinePointer` は、ウィンドウにキーボードフォーカスがある間、ポインターをその
+クライアント領域の中に留めます。ウィンドウの上で始まった移動は端で止まり、クライアントには
+相対移動が届き続けます。クライアントからの要求は不要で、Minecraft などの X11 のゲームに
+必要なのはこれです。こうしたゲームはポインターをグラブして中央へワープさせるため、閉じ込めが
+ないとワープの合間にカーソルがウィンドウの外へ出てしまいます。アプリのポインターロックを
+解除すると（`COMPOSITOR.cursor.setAppLockIgnored`、`bindAppLockIgnoreModifier`）、
+これも解除されます。タブレットなどの絶対座標デバイスは制限されません。
+
+```tsx
+<ManagedWindow confinePointer={window.appId.value?.startsWith("Minecraft") === true}>
+```
 
 ## ClientWindow
 

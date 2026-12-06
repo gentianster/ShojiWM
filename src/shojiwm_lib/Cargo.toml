@@ -5,13 +5,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+libc = "0.2.183"
 bitflags = "2.11.0"
 thiserror = "2.0.12"
-smithay = { git = "https://github.com/bea4dev/smithay.git", rev = "ba36cf26cd7cdf4431319392301c82ea226dfc52", features = ["use_system_lib", "xwayland"] }
-smithay-drm-extras = { git = "https://github.com/bea4dev/smithay.git", rev = "ba36cf26cd7cdf4431319392301c82ea226dfc52", package = "smithay-drm-extras", default-features = false }
+# The fork's rev is in the workspace's Cargo.toml.
+smithay = { workspace = true, features = ["use_system_lib", "xwayland"] }
+smithay-drm-extras = { workspace = true }
 # xwayland-satellite, run in-process on its own thread (see
 # `xwayland_satellite.rs`). Renamed so the crate does not clash with that module.
-satellite = { package = "xwayland-satellite", git = "https://github.com/gentianster/xwayland-satellite.git", rev = "06511b6d08665ed55f4966f2e24fa387e58c9d17" }
+satellite = { package = "xwayland-satellite", git = "https://github.com/gentianster/xwayland-satellite.git", rev = "2e0ffed59b1f45ce642bb0078386f83afff9bfb8" }
 wayland-protocols = { version = "0.32.12", features = ["server", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["server"] }
 # KDE-private protocols that plasmashell needs (taskbar window list, popup
@@ -44,13 +46,22 @@ resvg = "0.45.1"
 mimalloc = "0.1.52"
 calloop = "0.14.0"
 timescope = "0.1.3"
-tokio = { version = "1.47.1", features = ["sync", "time"] }
+tokio = { version = "1.47.1", features = ["sync", "time", "rt"] }
+# Talks to systemd-logind for the lid switch and suspend (see `power.rs`),
+# with the same build of zbus as the portal.
+zbus = { version = "5.15.0", default-features = false, features = ["tokio"] }
 lcms2 = "6"
+# Reads the monitor's make, model and serial from its EDID, as wlroots and
+# Hyprland do (see `drm_metadata::parse_edid_identity`).
+libdisplay-info = "0.3.0"
 
 [dev-dependencies]
 tokio = { version = "1.47.1", features = ["macros", "rt"] }
 wayland-client = "0.31.14"
-wayland-protocols = { version = "0.32.12", features = ["client"] }
+wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+# DummyRenderer, for building surface render elements without a GPU.
+smithay = { workspace = true, features = ["renderer_test"] }
 
 [features]
 # Hardened allocator for chasing heap corruption:

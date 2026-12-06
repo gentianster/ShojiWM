@@ -25,7 +25,9 @@ outputs.
 Calling `configure()` takes effect without restarting ShojiWM and also:
 
 - sets `XCURSOR_THEME` and `XCURSOR_SIZE` for processes started afterwards;
-- publishes those variables to the systemd and D-Bus activation environments;
+- publishes those variables to the systemd and D-Bus activation environments
+  in TTY sessions, or when nested publication is enabled with
+  `SHOJI_PUBLISH_ACTIVATION_ENV=1`;
 - discards ShojiWM's decoded cursor and GPU buffer caches; and
 - schedules the new named cursor for the next redraw.
 
@@ -115,6 +117,38 @@ window borders.
 
 A typical use is [during a drag](./drag-and-drop.md#changing-the-cursor-during-a-drag).
 In a nested (windowed) session the host draws the cursor, so the override
+has no visible effect there.
+
+## Rotating and stretching the cursor
+
+`setTransform(transform)` draws the cursor image scaled along its own axes,
+then rotated, both around the hotspot, until it is called again. `rotate` is
+in degrees, clockwise; a negative scale mirrors the image. Omitted fields keep
+their identity value, and `null` draws the cursor as is.
+
+```ts
+// Lean into the direction of travel and stretch along it.
+COMPOSITOR.cursor.setTransform({ rotate: -12, scaleX: 1.3, scaleY: 0.85 });
+COMPOSITOR.cursor.setTransform(null); // back to normal
+```
+
+`scaleAxis` turns the two scale axes by that many degrees, clockwise, without
+turning the image, so a cursor can be stretched along the direction it
+travels in and stay upright:
+
+```ts
+// Half as long again along the falling diagonal.
+COMPOSITOR.cursor.setTransform({ scaleX: 1.5, scaleAxis: 45 });
+```
+
+Scales must be non-zero and within ±8; anything else throws. The transform
+applies to theme cursors and client cursor surfaces alike, and stacks with
+`overrideKind`. While a transform is set, the cursor is drawn into the frame
+instead of on the display's cursor plane, so every pointer move repaints the
+area under it, as with any software cursor. The Rust SDK takes the same
+values as `COMPOSITOR.cursor.set_transform(Some(CursorTransform { .. }))`.
+
+In a nested (windowed) session the host draws the cursor, so the transform
 has no visible effect there.
 
 ## Ignoring app pointer locks

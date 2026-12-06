@@ -68,6 +68,40 @@ export interface KeyboardLayoutChangeEvent {
 
 export type KeyboardLayoutChangeListener = (event: KeyboardLayoutChangeEvent) => void;
 
+export interface LidSwitchEvent {
+  /** Whether the laptop lid is closed. */
+  readonly closed: boolean;
+  /**
+   * `true` when this is where the lid already was, not a movement: the state
+   * the switch reported when it came up (at startup, or back from another
+   * VT), or the state a reloaded config starts with. A broken switch can
+   * report closed this way while the lid is open, so act on movements only.
+   * 動きではなく、もともとの状態であることを表します（起動時や別の VT から戻ったときに
+   * スイッチが報告した状態、またはリロード後の設定が最初に受け取る状態）。壊れたスイッチは
+   * 蓋が開いていてもこの形で「閉じている」と報告することがあるため、動作のきっかけには
+   * `initial` でない通知だけを使ってください。
+   */
+  readonly initial: boolean;
+}
+
+export type LidSwitchListener = (event: LidSwitchEvent) => void;
+
+export interface KeyboardFocusChangeEvent {
+  /**
+   * The window that receives the keys, through its own surface or a popup;
+   * `undefined` while a layer surface, the lock screen or nothing does. A
+   * window stays `isFocused` while a panel borrows the keyboard; this says
+   * who the keys go to.
+   * キーを受け取るウィンドウ（ウィンドウ自身またはそのポップアップ経由）。
+   * レイヤーサーフェス、ロック画面、または何もキーを受け取らない間は `undefined`。
+   * パネルがキーボードを借りている間もウィンドウは `isFocused` のままですが、
+   * こちらは実際のキーの送り先を示します。
+   */
+  readonly windowId?: string;
+}
+
+export type KeyboardFocusChangeListener = (event: KeyboardFocusChangeEvent) => void;
+
 export interface WindowResizeEdges {
   left: boolean;
   right: boolean;
@@ -488,17 +522,41 @@ export interface CompositorEventController {
    */
   onKeyboardLayoutChange(listener: KeyboardLayoutChangeListener): () => void;
   /**
-   * Fires synchronously on every pointer move event.
+   * Reports the laptop lid on the first scheduler tick after enable/reload and
+   * whenever it closes or opens. Nothing is reported until a lid switch does;
+   * a close and reopen between two ticks are coalesced. On its own this only
+   * reports: systemd-logind still suspends on the lid unless the config takes
+   * it with `COMPOSITOR.power.takeOver`.
+   */
+  onLidSwitch(listener: LidSwitchListener): () => void;
+  /**
+   * Reports the window that has the keyboard on the first scheduler tick
+   * after enable/reload and whenever the keyboard moves to another window or
+   * off the windows (to a layer surface, the lock screen or nothing). Moves
+   * between two ticks are coalesced into the last one.
+   * 有効化/リロード後の最初のスケジューラーティックと、キーボードが別のウィンドウや
+   * ウィンドウ以外（レイヤーサーフェス、ロック画面、なし）へ移るたびに、キーボードを
+   * 持つウィンドウを通知します。ティック間の移動は最後のものにまとめられます。
+   */
+  onKeyboardFocusChange(listener: KeyboardFocusChangeListener): () => void;
+  /**
+   * Fires synchronously when the pointer moves, at most about once per display
+   * refresh: faster motion is coalesced into one event with the latest position
+   * and the combined `delta`. A listener always sees the latest position before
+   * any other input event, such as a button press.
    * Keep the listener short: input processing waits for it to return.
-   * ポインター移動イベントのたびに同期的に発火します。
+   * ポインターが移動すると同期的に発火します。発火はディスプレイのリフレッシュごとに
+   * 最大1回程度で、それより速い移動は最新の位置と合算した `delta` を持つ1つのイベントに
+   * まとめられます。ボタン押下などの他の入力イベントより前に、必ず最新の位置が届きます。
    * 入力処理はリスナーの完了を待つため、短い処理に留めてください。
    */
   onPointerMove(listener: PointerMoveListener): () => void;
   /**
-   * Fires asynchronously on every pointer move event.
+   * Fires asynchronously when the pointer moves, coalesced like `onPointerMove`.
    * The listener may return a `Promise`; the compositor awaits it before
    * completing the runtime dispatch.
-   * ポインター移動イベントのたびに非同期で発火します。リスナーは `Promise` を返せます。
+   * ポインターが移動すると非同期で発火します。`onPointerMove` と同様にまとめられます。
+   * リスナーは `Promise` を返せます。
    *
    * @example
    * ```ts
@@ -610,6 +668,10 @@ export interface CompositorEventController {
   /** @internal */
   emitKeyboardLayoutChange(event: KeyboardLayoutChangeEvent): void;
   /** @internal */
+  emitLidSwitch(event: LidSwitchEvent): void;
+  /** @internal */
+  emitKeyboardFocusChange(event: KeyboardFocusChangeEvent): void;
+  /** @internal */
   emitPointerMove(event: PointerMoveEvent): boolean;
   /** @internal */
   emitPointerMoveAsync(event: PointerMoveEvent): Promise<boolean>;
@@ -655,6 +717,8 @@ export function createCompositorEventController(): CompositorEventController {
   const outputChangeListeners = new Set<OutputChangeListener>();
   const inputDeviceChangeListeners = new Set<InputDeviceChangeListener>();
   const keyboardLayoutChangeListeners = new Set<KeyboardLayoutChangeListener>();
+  const lidSwitchListeners = new Set<LidSwitchListener>();
+  const keyboardFocusChangeListeners = new Set<KeyboardFocusChangeListener>();
   const pointerMoveListeners = new Set<PointerMoveListener>();
   const pointerMoveAsyncListeners = new Set<PointerMoveAsyncListener>();
   const gestureSwipeListeners = new Set<GestureSwipeListener>();
@@ -737,6 +801,14 @@ export function createCompositorEventController(): CompositorEventController {
     onKeyboardLayoutChange(listener) {
       keyboardLayoutChangeListeners.add(listener);
       return () => keyboardLayoutChangeListeners.delete(listener);
+    },
+    onLidSwitch(listener) {
+      lidSwitchListeners.add(listener);
+      return () => lidSwitchListeners.delete(listener);
+    },
+    onKeyboardFocusChange(listener) {
+      keyboardFocusChangeListeners.add(listener);
+      return () => keyboardFocusChangeListeners.delete(listener);
     },
     onPointerMove(listener) {
       pointerMoveListeners.add(listener);
@@ -884,6 +956,16 @@ export function createCompositorEventController(): CompositorEventController {
     },
     emitKeyboardLayoutChange(event) {
       for (const listener of keyboardLayoutChangeListeners) {
+        listener(event);
+      }
+    },
+    emitLidSwitch(event) {
+      for (const listener of lidSwitchListeners) {
+        listener(event);
+      }
+    },
+    emitKeyboardFocusChange(event) {
+      for (const listener of keyboardFocusChangeListeners) {
         listener(event);
       }
     },

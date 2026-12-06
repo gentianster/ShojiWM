@@ -227,7 +227,24 @@ How it looks:
 
 Notes:
 
-- Whether the display supports HDR is in `OutputInfo.hdrSupported`.
+- Whether the display supports HDR is in `OutputInfo.hdrSupported`, and what
+  its EDID says in `OutputInfo.hdrCapabilities`: `pq`, `hlg`, and, when the
+  display reports them, `maxLuminance`, `maxFrameAverageLuminance`,
+  `minLuminance` and `maxSdrLuminance` (cd/m²).
+- `OutputInfo.hdr` is present while the output actually runs HDR, with the
+  luminances in use: `maxLuminance`, `minLuminance` and `sdrLuminance` (the
+  latter follows the brightness under `"backlight"`). It is absent in SDR,
+  including when `hdr` is set but the display cannot take it.
+
+  ```ts
+  COMPOSITOR.event.onOutputChange(({outputs}) => {
+    for (const output of outputs) {
+      if (output.hdr) {
+        console.log(output.name, output.hdr.maxLuminance, output.hdr.sdrLuminance);
+      }
+    }
+  });
+  ```
 - On HDMI, the link has to carry 10 bits per color at the chosen mode;
   `OutputInfo.hdmi` and `availableModes[].clockKhz` let a config check that.
 - `SHOJI_HDR_OUTPUTS=eDP-1` (or `all`) turns HDR on without a config, and
@@ -266,6 +283,40 @@ Notes:
   window is not scanned out directly on it. The cursor stays a hardware cursor.
 - Screenshots and screen recordings are taken before the conversion, so they
   stay plain sRGB.
+
+### Variable refresh rate (`vrr`)
+
+With `vrr: true` the panel waits for each frame instead of refreshing at a fixed
+rate (adaptive sync, FreeSync, G-Sync Compatible), so games and video below the
+panel's refresh rate do not stutter. Tty only, and only on outputs whose
+connector reports `vrr_capable`; others log a warning and stay fixed. Switching
+it can cost a modeset on some drivers. Default `false`.
+
+```ts
+display['DP-1'] = {vrr: true};
+```
+
+`COMPOSITOR.output.reconfigure()` runs the configure function again, so VRR can
+follow what is on screen, for example on only while a fullscreen window has
+focus. In a Rust config it is the `vrr` field of `RuntimeOutputConfig`.
+
+### Direct scanout (`directScanout`)
+
+A fullscreen window whose buffer fits the display goes onto the primary plane
+as it is, with no copy (direct scanout); other client buffers can go onto
+overlay planes. With `directScanout: false` every frame of that output is
+composited instead. That costs a copy per frame and avoids the flicker some
+drivers show with scanout, for example NVIDIA with some games. Default `true`.
+
+```ts
+display['DP-1'] = {directScanout: false};
+```
+
+Tearing (`allowTearing`) does not depend on it: with direct scanout off, the
+composited frame of a tearing window is flipped asynchronously instead of the
+client's buffer. An output connected to a GPU other than the one that renders
+is composited anyway, so the setting changes nothing there. In a Rust config it
+is the `direct_scanout` field of `RuntimeOutputConfig`.
 
 ## Switching panels off (DPMS)
 
@@ -320,6 +371,81 @@ How the power state behaves:
   frame callback once a second so they do not stall. Screenshots and
   screencasts of that output fail until it is back on (the screencast portal
   retries).
+
+## Outputs with no display (headless)
+
+`COMPOSITOR.output.create` adds an output that has no connector behind it and
+returns its name; `COMPOSITOR.output.remove` takes it away again.
+
+```ts
+const name = COMPOSITOR.output.create({width: 1280, height: 720}); // 'HEADLESS-1'
+COMPOSITOR.output.create({name: 'stream', width: 1920, height: 1080, scale: 1.5});
+COMPOSITOR.output.resize(name, {width: 1920, height: 1080});
+COMPOSITOR.output.remove(name);
+```
+
+`COMPOSITOR.output.resize` gives it another size in place (`resize(name, 1920,
+1080)` in Rust): clients keep its `wl_output` and get the new mode, layer
+surfaces on it are configured to the new size, and windows stay. Resizing to
+the size it has does nothing.
+
+Without a `name` it is `HEADLESS-<n>`, the lowest `n` not in use. `scale` is the
+scale it starts with; `configure` can set a different one like for any output.
+In a Rust config it is
+`COMPOSITOR.output.create(HeadlessOutputOptions { width: 1280, height: 720, ..Default::default() })`.
+
+From then on it is an ordinary output that nobody looks at:
+
+- Clients see it (`wl_output`, `xdg-output`), layer surfaces can go on it, and
+  windows can be moved there.
+- It is in `COMPOSITOR.output.list`, and creating or removing it fires an
+  output change, so `configure` places it. Unless told otherwise it goes right
+  of the connected outputs at y 0, in the order the headless outputs were made.
+- The pointer crosses onto it like onto a real screen.
+- Screenshots and screencasts of it work (`grim -o`, the screencast portal). It
+  renders at 60 Hz, only for those and for the clients on it.
+
+Headless outputs need a TTY session; nested sessions have none. They last until
+removed or until the compositor exits, across config reloads too. A config that
+makes one at startup should give it a `name`, so a reload finds it instead of
+making a second one: creating an output whose name is taken fails with a
+warning in the log.
+
+## Night light (gamma)
+
+ShojiWM implements `wlr-gamma-control`, so night light tools such as
+[`wlsunset`](https://git.sr.ht/~kennylevinsen/wlsunset) and `gammastep` can
+warm the colours of each panel:
+
+```sh
+wlsunset -l 52.4 -L 4.9
+```
+
+The ramps go into the output's gamma LUT on the GPU, so they cost nothing per
+frame and show on screen only, not in screenshots or screencasts. One client at
+a time controls an output; when it exits, the output's normal colours come back.
+A switch to another VT and back restores the ramps. Outputs without a gamma LUT
+(nested sessions, drivers without one) refuse the client.
+
+## Clear colour
+
+Where nothing is drawn (no wallpaper yet, gaps the config leaves open) every
+output shows the clear colour, `#141a21` unless the config sets another:
+
+```tsx
+COMPOSITOR.output.setClearColor("#000000");
+```
+
+```rust
+COMPOSITOR.output.set_clear_color(hex("#000000"));
+```
+
+It takes the same colours as composition nodes: a hex string or straight-alpha
+RGBA in 0..1. Set while the config loads, it is in force from the first frame,
+so a session that starts locked (`COMPOSITOR.session.startLocked`) shows it
+until the lock surface arrives instead of the default. A config reload resets
+it to the default until the new config sets it again; a Rust config keeps the
+last colour it set across a reload. Fullscreen windows still sit on black.
 
 ## Frame pacing (triple buffering)
 
@@ -419,6 +545,15 @@ composition function.
 refreshRate}`), `position` (`{x, y}`), `scale`, `transform`, `subpixel`,
 `detectedSubpixel`, `availableModes`, and identification fields (`make`,
 `model`, `serial`, `connector`).
+
+On the tty backend, `make`, `model` and `serial` come from the monitor's EDID,
+in the same form as on wlroots-based compositors and Hyprland. `make` is the
+manufacturer's name (such as `Pixio USA`), or its three-letter PNP ID when the
+name is not known. `model` is the monitor name, or the product code (such as
+`0x60AD`) when the EDID has no name, as on many laptop panels. `serial` is the
+serial string, or the serial number (such as `0x00000001`). Many monitors put a
+placeholder there, so it does not tell two monitors of the same model apart. A
+field the EDID does not carry is `"Unknown"`.
 
 `subpixel` is the layout currently advertised, and `detectedSubpixel` the one
 the kernel reported, so a settings UI can show what a connector claims before

@@ -66,6 +66,17 @@ pub struct ClosingWindowSnapshot {
     /// the closing window back to full opacity for the frame(s) between
     /// animation completion and `FinalizeClose`.
     pub native_animation_completed: bool,
+    /// Framebuffer backdrop states of the window's `behind` effects, by slot
+    /// and output. Shared by the per-frame clones, so the element keeps its
+    /// id and pipeline textures through the close.
+    pub backdrop_effect_states: Arc<
+        Mutex<
+            std::collections::HashMap<
+                String,
+                crate::backend::shader_effect::ShaderEffectElementState,
+            >,
+        >,
+    >,
 }
 
 pub fn retarget_snapshot_rect(snapshot: &mut LiveWindowSnapshot, rect: LogicalRect) -> bool {
@@ -290,7 +301,13 @@ pub fn render_element_scene_signature<E: Element>(elements: &[E], scale: Scale<f
         element.id().hash(&mut hasher);
         crate::backend::signature::hash_debug(&mut hasher, &element.current_commit());
         let geometry = element.geometry(scale);
-        (geometry.loc.x, geometry.loc.y, geometry.size.w, geometry.size.h).hash(&mut hasher);
+        (
+            geometry.loc.x,
+            geometry.loc.y,
+            geometry.size.w,
+            geometry.size.h,
+        )
+            .hash(&mut hasher);
         crate::backend::signature::hash_debug(&mut hasher, &element.src());
         // Captured pixels can change (alpha, source transform) without a new client commit.
         element.alpha().to_bits().hash(&mut hasher);

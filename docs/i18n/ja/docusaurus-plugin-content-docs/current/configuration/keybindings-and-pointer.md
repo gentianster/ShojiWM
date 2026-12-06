@@ -7,7 +7,7 @@ sidebar_position: 5
 ## キーボードショートカット
 
 `COMPOSITOR.key.bind(id, shortcut, handler, options?)` はコンポジターレベルの
-キーボードショートカットを登録します。
+キーボード、マウスのサイドボタン、マウスホイールのショートカットを登録します。
 
 ```ts
 COMPOSITOR.key.bind('terminal', 'Super+T', () => {
@@ -20,7 +20,7 @@ COMPOSITOR.key.bind('terminal', 'Super+T', () => {
 | `id` | `string` | 一意な名前（ヘルプ UI に表示）。同じ id で再登録すると上書き。 |
 | `shortcut` | `string` | モディファイア＋キーの記法（例: `"Super+Shift+Left"`） |
 | `handler` | `() => void` | ショートカット発火時に呼ばれる |
-| `options` | `{on?: "press" \| "release", within?: number}` | 発火タイミング。デフォルトは `"press"`。`within` は下の「タップバインド」を参照 |
+| `options` | `{on?: "press" \| "release", within?: number, transparent?: boolean, nonConsuming?: boolean}` | 発火タイミング。デフォルトは `"press"`。`within` は下の「タップバインド」を参照 |
 
 ### ショートカットの記法
 
@@ -29,6 +29,18 @@ COMPOSITOR.key.bind('terminal', 'Super+T', () => {
 - **モディファイア:** `Super`・`Ctrl`・`Shift`・`Alt`
 - **キー:** 英字（`T`・`Q`）、矢印（`Left`・`Right`・`Up`・`Down`）、
   ファンクションキー（`F`）など
+- **キーコード:** `code:<xkb キーコード>` は、レイアウトに関係なく物理キーを指します。
+  コードは evdev コードに 8 を足した値で、`wev` が表示するものと同じです。数字段が
+  Shift なしで記号を出すレイアウト（フランス語 AZERTY など）でも、`Super+code:10`
+  から `Super+code:19` は 1 から 0 の刻印があるキーを指します。
+- **マウスボタン:** `MouseLeft`（`BTN_LEFT`、272）、`MouseRight`（`BTN_RIGHT`、273）、
+  `MouseMiddle`（`BTN_MIDDLE`、274）と、サイドボタンの `MouseBack`（`BTN_SIDE`、275）、
+  `MouseForward`（`BTN_EXTRA`、276）。名前の大文字と小文字は区別せず、発火タイミングは
+  デフォルトの `on: "press"` です。`on: "release"` のボタンバインドは無効になります。
+- **マウスホイール:** `WheelScrollUp`・`WheelScrollDown`・`WheelScrollLeft`・
+  `WheelScrollRight`。ホイールショートカットはマウスホイールの段階的なスクロールで
+  発火します。タッチパッドのスクロールは連続的なままで、通常どおりアプリケーションに
+  届きます。発火タイミングはデフォルトの `on: "press"` です。
 
 ```ts
 COMPOSITOR.key.bind('close', 'Super+Q', () => focused?.close());
@@ -36,7 +48,18 @@ COMPOSITOR.key.bind('move-tile-left', 'Super+Shift+Left', () => moveTile(-1));
 COMPOSITOR.key.bind('screenshot', 'Super+P', () => {
   COMPOSITOR.process.spawn({command: 'hyprshot -m region --raw | swappy -f -'});
 });
+COMPOSITOR.key.bind('focus-left', 'Super+WheelScrollUp', () => focusTile(-1));
+COMPOSITOR.key.bind('focus-right', 'Super+WheelScrollDown', () => focusTile(1));
+COMPOSITOR.key.bind('focus-left-button', 'Super+MouseBack', () => focusTile(-1));
+COMPOSITOR.key.bind('focus-right-button', 'Super+MouseForward', () => focusTile(1));
 ```
+
+サイドボタンのバインドは、指定したモディファイアと完全に一致したときだけ発火します。
+たとえば `Super+MouseForward` を登録しても、`MouseForward` 単体はフォーカス中の
+アプリケーションやゲームでそのまま使えます。一致したバインドは押下とリリースの両方を
+消費します。先にモディファイアを離しても同じで、モディファイア単体のタップバインドも
+発火しません。セッションのロック中やモーダルな入力グラブの間は、サイドボタンの
+ショートカットは動作しません。
 
 ### タップバインド（`on: "release"`）
 
@@ -49,6 +72,11 @@ COMPOSITOR.key.bind('screenshot', 'Super+P', () => {
 COMPOSITOR.key.bind('launcher-tap', 'Super', openLauncher, {on: 'release'});
 ```
 
+1分を超えて押されたままのキーは、押されていないものとして扱います。コンポジターが
+受け取れなかった解放（KVM の切り替えやキーボードの取り外し）のせいでタップバインドが
+効かなくなり続けるのを防ぐためです。実際に1分を超えて押し続けているキーでも、
+タップは取り消されません。
+
 `within`（ミリ秒）を付けると、素早いタップのときだけ発火します。ドラッグや
 [ゲームのポインターロックの無視](./cursor.md#アプリのポインターロックを無視する)で
 モディファイアを長く押していた場合は、離してもランチャーが開きません。
@@ -57,6 +85,85 @@ COMPOSITOR.key.bind('launcher-tap', 'Super', openLauncher, {on: 'release'});
 ```ts
 COMPOSITOR.key.bind('launcher-tap', 'Super', openLauncher, {on: 'release', within: 300});
 ```
+
+### 組み合わせの後に修飾キーを離す（`transparent`）
+
+タップバインドは、修飾キーをほかの操作のために押していた場合は発火しません。
+`transparent: true` を付けると、組み合わせの後も含め、修飾キーが離されるたびに
+発火します。`Alt+Tab` で開いたウィンドウスイッチャーは、`Alt` を離したときに
+こうして選択を確定できます:
+
+```ts
+COMPOSITOR.key.bind('switcher-next', 'Alt+Tab', () => switcher.next());
+COMPOSITOR.key.bind('switcher-commit', 'Alt', () => switcher.commit(), {
+  on: 'release',
+  transparent: true,
+});
+```
+
+キーボードの修飾キー状態からその修飾キーが外れた時点で発火します。外れた理由は
+問いません。キーを離した場合（両方の `Alt` を押していれば 2 つ目を離したとき）も、
+仮想キーボードがキーイベントなしで外した場合（`wtype -M alt -k Tab -m alt`）も
+同じです。単体のタップでも発火します。`within` は使えません。ほかのバインドと
+同じく、セッションのロック中や入力グラブがキーボードを取っている間は発火しません。
+Rust では `KeyBindOptions::new().on_release().transparent()` です。
+
+想定した組み合わせに限らず、その修飾キーを使うたびに発火します。`Shift` なら大文字を打つ
+たびに、`Alt` なら Alt+ドラッグでウィンドウを動かした後にも発火します。スイッチャーが
+開いていないときのように、確定するものがなければ何もしないようハンドラーを書いてください。
+
+### リピートとロック中のバインド
+
+`repeat: true` を付けると、キーを押している間ハンドラーが繰り返し呼ばれます。
+キーボードの `repeatDelay` の後、毎秒 `repeatRate` 回です（[入力](./input.md)を
+参照）。他のキーを押すと止まります。`locked: true` を付けると、セッションが
+ロックされている間も発火します。通常のバインドはロック画面に吸収されるので、
+音量、明るさ、メディアキーに使ってください。どちらもキーとデフォルトの
+`on: "press"` が必要で、マウスボタン、ホイール方向、タップには使えません。
+
+```ts
+COMPOSITOR.key.bind('volume-up', 'XF86AudioRaiseVolume', raiseVolume, {locked: true, repeat: true});
+```
+
+ハンドラーの中では、`COMPOSITOR.key.isRepeat()`（Rust では
+`COMPOSITOR.key.is_repeat()`）が、押し続けたキーのリピートで呼ばれたときは
+true、押した時の呼び出しでは false を返します。押した時だけ処理したり、
+リピートを別に扱ったりできます。ハンドラーの同期部分で読んでください。
+`await` の後ではハンドラーが既に戻っているため false になります。
+
+Rust では `bind_with` で同じオプションを渡します。
+
+```rust
+COMPOSITOR.key.bind_with(
+    "volume-up",
+    "XF86AudioRaiseVolume",
+    KeyBindOptions::new().locked().repeat(),
+    || COMPOSITOR.process.spawn(Command::exec(["wpctl", "set-volume", "@DEFAULT_SINK@", "5%+"])),
+);
+```
+
+### イベントをクライアントにも渡す（`nonConsuming`）
+
+バインドは通常、そのキーやボタンを奪い、フォーカス中のクライアントには届きません。
+`nonConsuming: true` を付けると、ハンドラーを実行したうえで、キーやボタンを本来の
+クライアントにも届けます。表示しているメニューを `Escape` で閉じつつ後ろのウィンドウにも
+`Escape` を渡す、左クリックを記録する、といった使い方ができます。
+
+```ts
+COMPOSITOR.key.bind('dismiss-menu', 'Escape', () => menu.close(), {nonConsuming: true});
+COMPOSITOR.key.bind('note-click', 'MouseLeft', () => idle.reset(), {nonConsuming: true});
+```
+
+キー（押下・リリースのどちらでも）とマウスボタンに使えます。修飾キー単体のタップと
+ホイール方向にはクライアントへ渡すイベントがないため拒否されます。Rust では
+`KeyBindOptions::new().non_consuming()` です。
+
+ほかのバインドと同じく、押している修飾キーがショートカットと完全に一致するときだけ
+発火します。`MouseLeft` は修飾キーなしのクリックだけに反応し、Shift+クリックや
+Ctrl+クリックには別のバインドが必要です。キーはハンドラーの実行前に、マウスボタンは
+実行後にクライアントへ届きます。`Auto` の SSD `<Popup>` が開いている間は、どの
+バインドよりも先に `Escape` がそれを閉じるため、`Escape` のバインドは実行されず、
+クライアントにもキーは届きません。
 
 ### 終了とリロード
 
@@ -76,8 +183,57 @@ COMPOSITOR.key.bind('reload', 'Super+Ctrl+R', () => {
 ```
 
 コマンドは `SHOJIWM_SOCKET` が指すソケット経由で実行中のコンポジターに伝わります。
-ShojiWM は起動するすべてのプロセス（と systemd/D-Bus のアクティベーション環境）に
-この変数を渡します。未設定の場合は `WAYLAND_DISPLAY` からソケットを求めます。
+ShojiWM は起動するすべてのプロセスにこの変数を渡します。TTYセッション、または
+`SHOJI_PUBLISH_ACTIVATION_ENV=1` でnestedでの公開を有効にした場合は、systemd/D-Busの
+アクティベーション環境にも渡します。未設定の場合は `WAYLAND_DISPLAY` からソケットを求めます。
+
+### 外部からキーを押す
+
+`shoji_wm --key <chord>` は、実行中のコンポジターでキーの組み合わせを押して離します。
+キーボードからの入力と同じ経路を通るので、キーバインディング、組み込みの
+`Super+Shift+Q`/`Super+Shift+R`、そしてフォーカス中のウィンドウに届きます。
+組み合わせはバインディングと同じ書式（`Super+Shift+Return`、`Ctrl+c`）です。キーは
+現在のレイアウト上の keysym として探され、`code:<xkb キーコード>` でコードを直接指定
+できます。そのレイアウトで Shift が必要な keysym には Shift が加わります。
+`--hold <ms>` を付けると、その時間だけ押し続けてから離します。キーリピートの
+確認に使えます。
+
+```sh
+shoji_wm --key Super+T
+shoji_wm --key XF86AudioRaiseVolume --hold 800
+printf 'key Super+T\n' | socat - UNIX-CONNECT:"$SHOJIWM_SOCKET"
+printf 'key XF86AudioRaiseVolume 800\n' | socat - UNIX-CONNECT:"$SHOJIWM_SOCKET"
+```
+
+### 仮想キーボード
+
+`wtype` などのツールは `zwp_virtual_keyboard_v1` を使い、独自のキーマップを
+アップロードします。そのキーは通常のキーボードと同じ経路を通ります。
+`wtype -M logo -k space -m logo` は `Super+space` のバインディングを、
+`wtype -k F13` は `F13` のバインディングを発火させ、打ち込んだ文字は送られた
+キーマップでフォーカス中のウィンドウに届くため、レイアウトにない文字も入力できます。
+バインディングは、ツールが選んだキーコードに関係なく、そのキーマップの keysym で
+照合されます。`code:<xkb keycode>` のバインディングは、同じ keysym を持つ
+現在のレイアウトのキーと照合されます。仮想キーボードが入力している間、フォーカス中の
+ウィンドウはそのキーマップを使い、別のキーボードからの次のキー入力かツールの終了で
+元のレイアウトに戻ります。config に通知されるレイアウトは変わりません。
+
+fcitx5 などのインプットメソッドはキーボードをグラブし、処理しなかったキーを自身の
+仮想キーボードから送り返します。これらのキーはキーバインディングを通らず、現在の
+レイアウトのままフォーカス中のウィンドウに直接届きます。元のキーはインプットメソッドに
+届く前にすでにキーバインディングを通っているためです。
+
+### 仮想ポインター
+
+ShojiWM は `zwlr_virtual_pointer_manager_v1`（バージョン 2）を提供します。
+`wlrctl pointer move 100 0`、`wlrctl pointer click left` やリモートデスクトップの
+サーバーは、マウスと同じ経路でポインターを動かします。ホットコーナー、ポインター
+領域、入力グラブ、`bindWindowMoveModifier` もこれを受け取ります。特定の出力向けに
+作られた仮想ポインターは、絶対座標の移動をその出力に対応させます。
+`axis_source` も `axis_discrete` も指定しないスクロールは、スクロール量 15 を
+1 ノッチとするマウスホイールとしてクライアントに届きます。ソースを指定した
+スクロールはそのソースのままです。`wlrctl pointer scroll` は `finger` を送るので、
+クライアントはタッチパッドと同じく滑らかにスクロールします。
 
 ## ポインター
 

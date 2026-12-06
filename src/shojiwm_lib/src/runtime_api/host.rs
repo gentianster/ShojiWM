@@ -22,7 +22,9 @@ use crate::{
     activation_environment::RuntimeEnvUpdates,
     config::RuntimeDisplayConfigUpdate,
     cursor::RuntimeCursorConfigUpdate,
+    headless_output::RuntimeHeadlessOutputRequest,
     output_power::RuntimeOutputPowerRequest,
+    power::RuntimePowerRequest,
     runtime_debug::RuntimeDebugConfigUpdate,
     runtime_input::RuntimeInputConfigUpdate,
     runtime_key_binding::RuntimeKeyBindingConfigUpdate,
@@ -50,6 +52,9 @@ pub enum HostMessage {
     Cursor(RuntimeCursorConfigUpdate),
     /// Switch outputs on or off (`COMPOSITOR.output.setPower`).
     OutputPower(RuntimeOutputPowerRequest),
+    HeadlessOutput(RuntimeHeadlessOutputRequest),
+    /// Take the lid from logind, or suspend and the like (`COMPOSITOR.power`).
+    Power(RuntimePowerRequest),
     /// Result of a posted (fire-and-forget) pointer or gesture hook.
     PointerHookResult(DecorationPointerMoveAsyncInvocation),
     /// A hot reload prepared in the background is done. `Ok` makes the
@@ -80,8 +85,19 @@ pub enum HostMessage {
     CursorPosition(crate::cursor::RuntimeCursorPositionTarget),
     /// Show one cursor everywhere, or stop (`COMPOSITOR.cursor.overrideKind`).
     CursorOverride(Option<crate::cursor::CursorOverride>),
+    /// Rotate and scale the cursor image, or stop
+    /// (`COMPOSITOR.cursor.setTransform`).
+    CursorTransform(Option<crate::cursor::CursorTransform>),
     /// Show, move, restyle or dispose of a drag view (`drag.show()`).
     DragView(crate::dnd::DragViewCommand),
+    /// Start the session locked (`COMPOSITOR.session.startLocked`), like
+    /// [`RuntimeLauncher::start_locked`](super::RuntimeLauncher::start_locked).
+    /// Honored only while the config first loads, before any client runs.
+    StartLocked,
+    /// The colour under everything on every output, premultiplied RGBA
+    /// (`COMPOSITOR.output.setClearColor`). Sent while the config first
+    /// loads, it is in force from the first frame.
+    ClearColor([f32; 4]),
 }
 
 /// When a runtime that keeps a clock per output (see `SchedulerTickRequest`)
@@ -110,6 +126,7 @@ pub struct RuntimeConfigDelta {
     pub process_config: Option<RuntimeProcessConfigUpdate>,
     pub debug_config: Option<RuntimeDebugConfigUpdate>,
     pub process_actions: Vec<RuntimeProcessAction>,
+    pub start_locked: bool,
 }
 
 impl RuntimeConfigDelta {
@@ -123,6 +140,7 @@ impl RuntimeConfigDelta {
             && self.process_config.is_none()
             && self.debug_config.is_none()
             && self.process_actions.is_empty()
+            && !self.start_locked
     }
 
     pub fn publish(self, host: &RuntimeHost) {
@@ -130,6 +148,10 @@ impl RuntimeConfigDelta {
             return;
         }
         let mut messages = Vec::new();
+        // Before anything that could start a client (process config/actions).
+        if self.start_locked {
+            messages.push(HostMessage::StartLocked);
+        }
         messages.extend(self.display_config.map(HostMessage::Display));
         messages.extend(self.workspace_config.map(HostMessage::Workspace));
         messages.extend(self.key_binding_config.map(HostMessage::KeyBindings));

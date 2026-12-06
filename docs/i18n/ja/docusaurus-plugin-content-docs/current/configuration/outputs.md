@@ -224,7 +224,24 @@ display['DP-1'] = {
 
 補足:
 
-- ディスプレイが HDR に対応しているかは `OutputInfo.hdrSupported` で分かります。
+- ディスプレイが HDR に対応しているかは `OutputInfo.hdrSupported` で、EDID の
+  内容は `OutputInfo.hdrCapabilities` で分かります。`pq`・`hlg` と、ディスプレイが
+  示していれば `maxLuminance`・`maxFrameAverageLuminance`・`minLuminance`・
+  `maxSdrLuminance`（cd/m²）が入ります。
+- `OutputInfo.hdr` は出力が実際に HDR で動作している間だけ存在し、使用中の
+  輝度 `maxLuminance`・`minLuminance`・`sdrLuminance` を持ちます（`"backlight"` の
+  ときは `sdrLuminance` が明るさに連動します）。SDR のときは存在せず、`hdr` を
+  設定してもディスプレイが対応していない場合も同様です。
+
+  ```ts
+  COMPOSITOR.event.onOutputChange(({outputs}) => {
+    for (const output of outputs) {
+      if (output.hdr) {
+        console.log(output.name, output.hdr.maxLuminance, output.hdr.sdrLuminance);
+      }
+    }
+  });
+  ```
 - HDMI では、選んだモードで 1 色 10 ビットを伝送できる帯域が必要です。
   `OutputInfo.hdmi` と `availableModes[].clockKhz` で設定から確認できます。
 - `SHOJI_HDR_OUTPUTS=eDP-1`（または `all`）で設定なしに HDR を有効にでき、
@@ -261,6 +278,41 @@ display['DP-1'] = {
 - HDR と同じく変換パスを 1 回通すため、その出力ではフルスクリーンのウィンドウを
   直接スキャンアウトしません。カーソルはハードウェアカーソルのままです。
 - スクリーンショットと画面録画は変換前の内容なので、通常の sRGB のままです。
+
+### 可変リフレッシュレート（`vrr`）
+
+`vrr: true` にすると、パネルは一定の間隔ではなくフレームごとにそれを待って更新します
+（アダプティブシンク、FreeSync、G-Sync Compatible）。パネルのリフレッシュレートより
+遅いゲームや動画がカクつきません。TTY のみで、コネクターが `vrr_capable` を示す出力
+だけが対応します。それ以外の出力は警告をログに出し、固定のままです。ドライバーに
+よっては切り替えにモードセットを伴います。既定は `false`。
+
+```ts
+display['DP-1'] = {vrr: true};
+```
+
+`COMPOSITOR.output.reconfigure()` で configure 関数を再実行できるので、フルスクリーンの
+ウィンドウにフォーカスがある間だけなど、画面の内容に合わせて VRR を切り替えられます。
+Rust の config では `RuntimeOutputConfig` の `vrr` フィールドです。
+
+### ダイレクトスキャンアウト（`directScanout`）
+
+ディスプレイに合うバッファを持つ全画面ウィンドウは、コピーなしでそのままプライマリ
+プレーンに載ります（ダイレクトスキャンアウト）。ほかのクライアントのバッファも
+オーバーレイプレーンに載ることがあります。`directScanout: false` にすると、その出力の
+フレームはすべて合成されます。フレームごとにコピーが増える代わりに、一部のドライバーで
+スキャンアウト時に出るちらつき（NVIDIA と一部のゲームなど）を避けられます。既定は
+`true`。
+
+```ts
+display['DP-1'] = {directScanout: false};
+```
+
+テアリング（`allowTearing`）はこれに依存しません。ダイレクトスキャンアウトを切った
+場合は、クライアントのバッファの代わりに合成したフレームを非同期にフリップします。
+描画する GPU とは別の GPU につながった出力はもともと合成されるので、この設定は
+影響しません。Rust の config では `RuntimeOutputConfig` の `direct_scanout`
+フィールドです。
 
 ## パネルの電源を切る（DPMS）
 
@@ -313,6 +365,80 @@ COMPOSITOR.output.setPower('on');
   フレームコールバックを送るので、止まったままにはなりません。その出力の
   スクリーンショットや画面共有は、点灯するまで失敗します（画面共有ポータルは
   再試行します）。
+
+## ディスプレイのない出力（ヘッドレス）
+
+`COMPOSITOR.output.create` はコネクターのない出力を追加し、その名前を返します。
+`COMPOSITOR.output.remove` で取り除きます。
+
+```ts
+const name = COMPOSITOR.output.create({width: 1280, height: 720}); // 'HEADLESS-1'
+COMPOSITOR.output.create({name: 'stream', width: 1920, height: 1080, scale: 1.5});
+COMPOSITOR.output.resize(name, {width: 1920, height: 1080});
+COMPOSITOR.output.remove(name);
+```
+
+`COMPOSITOR.output.resize`（Rust では `resize(name, 1920, 1080)`）は出力を残したまま
+サイズを変えます。クライアントは同じ `wl_output` で新しいモードを受け取り、その上の
+レイヤーサーフェスは新しいサイズで configure され、ウィンドウもそのまま残ります。
+今と同じサイズへの変更では何も起きません。
+
+`name` を省くと、使われていない最小の `n` で `HEADLESS-<n>` になります。`scale` は
+初期スケールで、ほかの出力と同じく `configure` で変えられます。Rust の設定では
+`COMPOSITOR.output.create(HeadlessOutputOptions { width: 1280, height: 720, ..Default::default() })`
+です。
+
+以後は、誰も見ていないだけの通常の出力です:
+
+- クライアントから見え（`wl_output`、`xdg-output`）、レイヤーサーフェスを置いたり
+  ウィンドウを移したりできます。
+- `COMPOSITOR.output.list` に含まれ、作成・削除で出力変更イベントが起きるので、
+  `configure` が配置します。指定がなければ、接続中の出力の右、y 0 に、作った順に
+  並びます。
+- ポインターは実際の画面と同じように移動できます。
+- スクリーンショットや画面共有（`grim -o`、画面共有ポータル）が使えます。描画は
+  60 Hz で、それらとその出力上のクライアントのためだけに行われます。
+
+ヘッドレス出力は TTY セッションでのみ使え、ネスト実行にはありません。削除するか
+コンポジターが終了するまで残り、設定の再読み込みでも消えません。起動時に作る
+設定では `name` を付けてください。再読み込みで 2 つ目を作らずに済みます。
+使用中の名前で作ろうとすると、ログに警告を出して失敗します。
+
+## ナイトライト（ガンマ）
+
+ShojiWM は `wlr-gamma-control` を実装しているので、
+[`wlsunset`](https://git.sr.ht/~kennylevinsen/wlsunset) や `gammastep` などの
+ナイトライトツールで各パネルの色を暖かくできます。
+
+```sh
+wlsunset -l 52.4 -L 4.9
+```
+
+ランプは GPU 上の出力のガンマ LUT に入るので、フレームごとの負荷はなく、画面にだけ
+反映され、スクリーンショットや画面録画には入りません。一つの出力を同時に制御できる
+クライアントは一つで、そのクライアントが終了すると出力の色は元に戻ります。別の VT に
+切り替えて戻ってもランプは復元されます。ガンマ LUT のない出力（ネストしたセッション、
+LUT を持たないドライバー）はクライアントを拒否します。
+
+## クリアカラー
+
+何も描画されていない部分（壁紙がまだない、設定が空けた隙間など）には、各出力が
+クリアカラーを表示します。設定が指定しなければ `#141a21` です。
+
+```tsx
+COMPOSITOR.output.setClearColor("#000000");
+```
+
+```rust
+COMPOSITOR.output.set_clear_color(hex("#000000"));
+```
+
+色の指定はコンポジションノードと同じで、16 進文字列か、0..1 のストレートアルファ
+RGBA です。設定の読み込み中に指定すれば最初のフレームから適用されるので、ロック
+状態で開始するセッション（`COMPOSITOR.session.startLocked`）でも、ロック画面が届く
+までは既定色ではなくこの色が表示されます。設定を再読み込みすると、新しい設定が
+再び指定するまで既定色に戻ります（Rust の config では最後に指定した色が再読み込み
+後も保たれます）。全画面ウィンドウの背後は引き続き黒です。
 
 ## フレームの出し方（トリプルバッファ）
 
@@ -411,6 +537,15 @@ COMPOSITOR.rendering.framePacing = () =>
 `position`（`{x, y}`）・`scale`・`transform`・`subpixel`・`detectedSubpixel`・
 `availableModes`、および識別情報（`make`・`model`・`serial`・`connector`）が
 含まれます。
+
+tty バックエンドでは、`make`・`model`・`serial` はモニターの EDID から読みます。
+形式は wlroots 系のコンポジターや Hyprland と同じです。
+`make` はメーカー名（`Pixio USA` など）で、名前が分からないメーカーは 3 文字の PNP ID になります。
+`model` はモニター名です。
+ノートパソコンの内蔵パネルなど、EDID に名前がない場合は製品コード（`0x60AD` など）になります。
+`serial` はシリアル文字列か、なければシリアル番号（`0x00000001` など）です。
+仮の値を入れているモニターが多く、同じ型番のモニター 2 台は見分けられません。
+EDID に含まれない項目は `"Unknown"` になります。
 
 `subpixel` は現在通知している配列、`detectedSubpixel` はカーネルが報告した配列です。
 設定 UI は、上書きされる前にコネクターが何を報告しているかを表示できます。

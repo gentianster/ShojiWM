@@ -10,27 +10,14 @@
 use std::io;
 
 use smithay::reexports::drm::control::{
-    Device as ControlDevice,
-    ResourceHandle,
-    connector,
-    crtc,
-    property,
+    Device as ControlDevice, ResourceHandle, connector, crtc, property,
 };
-use tracing::{
-    debug,
-    info,
-    warn,
-};
+use tracing::{debug, info, warn};
 
 use super::{ColorPrimaries, OutputColorMode};
 
 /// CTA-861-G HDR static metadata parsed from the EDID.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq
-)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EdidHdrMetadata {
     /// Display accepts SMPTE ST 2084 (PQ) EOTF.
     pub supports_pq: bool,
@@ -56,6 +43,7 @@ const PROP_HDR_OUTPUT_METADATA: &str = "HDR_OUTPUT_METADATA";
 const PROP_MAX_BPC: &str = "max bpc";
 const PROP_BROADCAST_RGB: &str = "Broadcast RGB";
 const PROP_CONTENT_TYPE: &str = "content type";
+const PROP_COLOR_RANGE: &str = "COLOR_RANGE";
 /// CRTC colour-pipeline blobs ShojiWM never programs; 0 means bypass.
 const CRTC_COLOR_BLOBS: [&str; 3] = ["DEGAMMA_LUT", "CTM", "GAMMA_LUT"];
 
@@ -91,15 +79,10 @@ fn find_connector_property(
     conn: &connector::Info,
     name: &str,
 ) -> Option<(property::Info, property::RawValue)> {
-    find_object_property(
-        device,
-        conn
-            .handle(), 
-        name,
-    )
+    find_object_property(device, conn.handle(), name)
 }
 
-fn find_object_property(
+pub(crate) fn find_object_property(
     device: &impl ControlDevice,
     handle: impl ResourceHandle,
     name: &str,
@@ -122,10 +105,7 @@ pub fn read_edid_hdr(
     device: &impl ControlDevice,
     conn: &connector::Info,
 ) -> Option<EdidHdrMetadata> {
-    let (_, blob_id) = find_connector_property(
-        device,
-        conn,
-        PROP_EDID)?;
+    let (_, blob_id) = find_connector_property(device, conn, PROP_EDID)?;
     if blob_id == 0 {
         return None;
     }
@@ -222,7 +202,11 @@ fn half_to_f32(bits: u16) -> f32 {
         0x1f => f32::INFINITY,
         exponent => (1.0 + mantissa / 1024.0) * 2f32.powi(i32::from(exponent) - 15),
     };
-    if bits & 0x8000 != 0 { -magnitude } else { magnitude }
+    if bits & 0x8000 != 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 /// Call `visit(tag, payload)` for each data block of a CTA data block
@@ -304,7 +288,12 @@ pub fn parse_edid_primaries(edid: &[u8]) -> Option<super::primaries::PrimariesCh
         white: point(8, bytes[1], 0),
     };
     // A triangle with real area and every point on the chromaticity plane.
-    let points = [primaries.red, primaries.green, primaries.blue, primaries.white];
+    let points = [
+        primaries.red,
+        primaries.green,
+        primaries.blue,
+        primaries.white,
+    ];
     let plausible = points
         .iter()
         .all(|point| point.x > 0.0 && point.y > 0.0 && point.x + point.y < 1.0);
@@ -360,12 +349,12 @@ impl HdmiLinkCapability {
     pub fn max_bandwidth_gbps(&self) -> Option<f32> {
         if let Some(rate) = self.max_frl_rate.filter(|rate| *rate > 0) {
             return match rate {
-                1 => Some(9.0),   // 3 Gbps x 3 lanes
-                2 => Some(18.0),  // 6 Gbps x 3 lanes
-                3 => Some(24.0),  // 6 Gbps x 4 lanes
-                4 => Some(32.0),  // 8 Gbps x 4 lanes
-                5 => Some(40.0),  // 10 Gbps x 4 lanes
-                6 => Some(48.0),  // 12 Gbps x 4 lanes
+                1 => Some(9.0),  // 3 Gbps x 3 lanes
+                2 => Some(18.0), // 6 Gbps x 3 lanes
+                3 => Some(24.0), // 6 Gbps x 4 lanes
+                4 => Some(32.0), // 8 Gbps x 4 lanes
+                5 => Some(40.0), // 10 Gbps x 4 lanes
+                6 => Some(48.0), // 12 Gbps x 4 lanes
                 _ => None,
             };
         }
@@ -438,9 +427,7 @@ pub fn parse_edid_hdmi_link(edid: &[u8]) -> Option<HdmiLinkCapability> {
                 if let Some(&code) = payload.get(4)
                     && code != 0
                 {
-                    caps.max_tmds_khz = caps
-                        .max_tmds_khz
-                        .max(Some(u32::from(code) * 5_000));
+                    caps.max_tmds_khz = caps.max_tmds_khz.max(Some(u32::from(code) * 5_000));
                 }
                 if let Some(&byte) = payload.get(7) {
                     caps.max_frl_rate = Some(byte >> 4);
@@ -464,6 +451,61 @@ pub fn read_edid_hdmi_link(
     }
     let edid = device.get_property_blob(blob_id).ok()?;
     parse_edid_hdmi_link(&edid)
+}
+
+/// Make, model and serial of the display, in the form wlroots and Hyprland
+/// report them: both read them with libdisplay-info, as this does, so a
+/// monitor carries the same names here as there. Configs tell monitors apart
+/// by these, and `wl_output` reports them to clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdidIdentity {
+    /// The manufacturer's name (`AU Optronics`), or its three-letter PNP ID
+    /// (`PXO`) when libdisplay-info does not know it.
+    pub make: String,
+    /// The monitor name descriptor, or the product code (`0x60AD`) when there
+    /// is none, as on many laptop panels.
+    pub model: String,
+    /// The serial string descriptor, or the serial number (`0x00000001`)
+    /// when it is not 0. Many displays put a placeholder here, so it is not
+    /// unique.
+    pub serial: Option<String>,
+}
+
+/// Parse the display's make, model and serial from an EDID.
+///
+/// libdisplay-info ends a descriptor's text at a NUL as well as at a line
+/// feed and escapes control codes, so nothing here can carry a NUL into a
+/// protocol string (which panics on send).
+pub fn parse_edid_identity(edid: &[u8]) -> Option<EdidIdentity> {
+    let info = libdisplay_info::info::Info::parse_edid(edid).ok()?;
+    let vendor = info.edid()?.vendor_product();
+    // For an ID it has no name for, libdisplay-info answers `PNP(XXX)`;
+    // wlroots and Hyprland give the ID alone.
+    let make = info
+        .make()
+        .filter(|make| !make.starts_with("PNP("))
+        .unwrap_or_else(|| vendor.manufacturer.iter().collect());
+    let model = info
+        .model()
+        .unwrap_or_else(|| format!("0x{:04X}", vendor.product));
+    Some(EdidIdentity {
+        make,
+        model,
+        serial: info.serial(),
+    })
+}
+
+/// Read the connector's EDID and extract the display's make, model and serial.
+pub fn read_edid_identity(
+    device: &impl ControlDevice,
+    conn: &connector::Info,
+) -> Option<EdidIdentity> {
+    let (_, blob_id) = find_connector_property(device, conn, PROP_EDID)?;
+    if blob_id == 0 {
+        return None;
+    }
+    let edid = device.get_property_blob(blob_id).ok()?;
+    parse_edid_identity(&edid)
 }
 
 /// CTA-861-G luminance code decoding: 50 * 2^(code/32) cd/m².
@@ -510,19 +552,13 @@ pub fn apply_hdr_connector_state(
             .values()
             .1
             .iter()
-            .find(|entry| entry
-                .name()
-                .to_str() == Ok("BT2020_RGB"))
+            .find(|entry| entry.name().to_str() == Ok("BT2020_RGB"))
             .map(|entry| entry.value()),
         _ => None,
     }
     .ok_or_else(|| io::Error::other("Colorspace property has no BT2020_RGB entry"))?;
 
-    let (metadata_info, _) = find_connector_property(
-        device,
-        conn,
-        PROP_HDR_OUTPUT_METADATA
-    )
+    let (metadata_info, _) = find_connector_property(device, conn, PROP_HDR_OUTPUT_METADATA)
         .ok_or_else(|| io::Error::other("connector has no HDR_OUTPUT_METADATA property"))?;
 
     // What we actually put on the wire, as opposed to what the sink can do —
@@ -553,23 +589,11 @@ pub fn apply_hdr_connector_state(
             eotf: HDMI_EOTF_ST2084,
             metadata_type: HDMI_STATIC_METADATA_TYPE1,
             display_primaries: [
-                [
-                    chroma.red.to_cta861().0,
-                    chroma.red.to_cta861().1
-                ],
-                [
-                    chroma.green.to_cta861().0,
-                    chroma.green.to_cta861().1
-                ],
-                [
-                    chroma.blue.to_cta861().0,
-                    chroma.blue.to_cta861().1
-                ],
+                [chroma.red.to_cta861().0, chroma.red.to_cta861().1],
+                [chroma.green.to_cta861().0, chroma.green.to_cta861().1],
+                [chroma.blue.to_cta861().0, chroma.blue.to_cta861().1],
             ],
-            white_point: [
-                chroma.white.to_cta861().0,
-                chroma.white.to_cta861().1
-            ],
+            white_point: [chroma.white.to_cta861().0, chroma.white.to_cta861().1],
             max_display_mastering_luminance: content_peak,
             min_display_mastering_luminance: (min_display_luminance * 10000.0).round() as u16,
             // Upper bounds, not estimates: no pixel and no frame average can
@@ -582,16 +606,8 @@ pub fn apply_hdr_connector_state(
     let property::Value::Blob(blob_id) = blob else {
         return Err(io::Error::other("create_property_blob returned non-blob"));
     };
-    device.set_property(
-        conn.handle(),
-        metadata_info.handle(),
-        blob_id
-    )?;
-    device.set_property(
-        conn.handle(),
-        colorspace_info.handle(),
-        bt2020_value
-    )?;
+    device.set_property(conn.handle(), metadata_info.handle(), blob_id)?;
+    device.set_property(conn.handle(), colorspace_info.handle(), bt2020_value)?;
     debug!(
         connector = ?conn.handle(),
         blob_id,
@@ -605,55 +621,29 @@ pub fn apply_hdr_connector_state(
 
 /// Best-effort reset for SDR outputs: clears HDR metadata and Colorspace
 /// leftovers from a previous session so the sink drops out of HDR mode.
-pub fn reset_hdr_connector_state(
-    device: &impl ControlDevice,
-    conn: &connector::Info
-) {
-    if let Some((info, current)) = find_connector_property(
-        device,
-        conn,
-        PROP_HDR_OUTPUT_METADATA
-    )
+pub fn reset_hdr_connector_state(device: &impl ControlDevice, conn: &connector::Info) {
+    if let Some((info, current)) = find_connector_property(device, conn, PROP_HDR_OUTPUT_METADATA)
         && current != 0
-            && let Err(error) = device.set_property(
-                conn.handle(),
-                info.handle(),
-                0
-            ) {
-                warn!(
-                    ?error,
-                    "failed to clear HDR_OUTPUT_METADATA"
-                );
-            }
-    if let Some((info, current)) = find_connector_property(
-        device,
-        conn,
-        PROP_COLORSPACE
-    ) {
+        && let Err(error) = device.set_property(conn.handle(), info.handle(), 0)
+    {
+        warn!(?error, "failed to clear HDR_OUTPUT_METADATA");
+    }
+    if let Some((info, current)) = find_connector_property(device, conn, PROP_COLORSPACE) {
         let default_value = match info.value_type() {
             property::ValueType::Enum(values) => values
                 .values()
                 .1
                 .iter()
-                .find(|entry| entry.name()
-                    .to_str() == Ok("Default"))
+                .find(|entry| entry.name().to_str() == Ok("Default"))
                 .map(|entry| entry.value()),
             _ => None,
         };
         if let Some(default_value) = default_value
             && current != default_value
-                && let Err(error) =
-                    device.set_property(
-                        conn.handle(),
-                        info.handle(),
-                        default_value
-                    )
-                {
-                    warn!(
-                        ?error,
-                        "failed to reset Colorspace"
-                    );
-                }
+            && let Err(error) = device.set_property(conn.handle(), info.handle(), default_value)
+        {
+            warn!(?error, "failed to reset Colorspace");
+        }
     }
 }
 
@@ -687,19 +677,15 @@ fn enum_entry_value(info: &property::Info, entry: &str) -> Option<property::RawV
 /// `Broadcast RGB` and `content type` likewise go back to the kernel defaults
 /// (Automatic, No Data) instead of whatever the last master chose, e.g. a KWin
 /// session that used Full range or the Graphics content type.
+///
+/// On NVIDIA the CRTC's planes also get COLOR_RANGE set to full range (see
+/// `reset_nvidia_plane_color_range`).
 pub fn reset_inherited_color_state(
     device: &impl ControlDevice,
     crtc: crtc::Handle,
     conn: &connector::Info,
 ) {
-    let output = format!(
-        "{}-{}",
-        conn
-            .interface()
-                .as_str(),
-        conn
-            .interface_id()
-    );
+    let output = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
     // What actually changed, so the INFO line below tells "reset something",
     // "found nothing to reset" and "never ran" apart in an ordinary session log.
     let mut reset: Vec<&'static str> = Vec::new();
@@ -707,11 +693,7 @@ pub fn reset_inherited_color_state(
         if let Some((info, current)) = find_object_property(device, crtc, name)
             && current != 0
         {
-            match device.set_property(
-                crtc,
-                info.handle(),
-                0,
-            ) {
+            match device.set_property(crtc, info.handle(), 0) {
                 Ok(()) => {
                     debug!(
                         %output,
@@ -744,13 +726,7 @@ pub fn reset_inherited_color_state(
         if current == value {
             continue;
         }
-        match device.set_property(
-            conn
-                .handle(),
-            info
-                .handle(),
-            value,
-        ) {
+        match device.set_property(conn.handle(), info.handle(), value) {
             Ok(()) => reset.push(name),
             Err(error) => warn!(
                 %output,
@@ -759,6 +735,9 @@ pub fn reset_inherited_color_state(
                 "failed to reset inherited connector property"
             ),
         }
+    }
+    if is_nvidia_device(device) {
+        reset_nvidia_plane_color_range(device, crtc, &output, &mut reset);
     }
     if reset.is_empty() {
         info!(
@@ -776,22 +755,83 @@ pub fn reset_inherited_color_state(
     }
 }
 
+fn is_nvidia_device(device: &impl ControlDevice) -> bool {
+    device.get_driver().is_ok_and(|driver| {
+        driver
+            .name()
+            .to_string_lossy()
+            .to_lowercase()
+            .contains("nvidia")
+            || driver
+                .description()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("nvidia")
+    })
+}
+
+/// NVIDIA treats RGB planes as limited range (16-235) unless COLOR_RANGE says
+/// otherwise, which washes the desktop out
+/// (https://github.com/NVIDIA/open-gpu-kernel-modules/discussions/1105).
+/// KWin and aquamarine set it to full range on every NVIDIA RGB plane; smithay's
+/// commits never touch it, so setting it once here keeps it for every plane
+/// this CRTC can scan out from. Only RGB buffers reach these planes.
+fn reset_nvidia_plane_color_range(
+    device: &impl ControlDevice,
+    crtc: crtc::Handle,
+    output: &str,
+    reset: &mut Vec<&'static str>,
+) {
+    let Ok(resources) = device.resource_handles() else {
+        return;
+    };
+    let Ok(planes) = device.plane_handles() else {
+        return;
+    };
+    let mut changed = false;
+    for plane in planes {
+        let Ok(info) = device.get_plane(plane) else {
+            continue;
+        };
+        if !resources
+            .filter_crtcs(info.possible_crtcs())
+            .contains(&crtc)
+        {
+            continue;
+        }
+        let Some((property, current)) = find_object_property(device, plane, PROP_COLOR_RANGE)
+        else {
+            continue;
+        };
+        let Some(full) = enum_entry_value(&property, "YCbCr full range") else {
+            continue;
+        };
+        if current == full {
+            continue;
+        }
+        match device.set_property(plane, property.handle(), full) {
+            Ok(()) => {
+                debug!(%output, ?plane, previous = current, "set NVIDIA plane COLOR_RANGE to full");
+                changed = true;
+            }
+            Err(error) => warn!(
+                %output,
+                ?plane,
+                ?error,
+                "failed to set NVIDIA plane COLOR_RANGE to full"
+            ),
+        }
+    }
+    if changed {
+        reset.push(PROP_COLOR_RANGE);
+    }
+}
+
 /// Free an HDR_OUTPUT_METADATA blob created by [`apply_hdr_connector_state`].
 /// Best-effort: the kernel reclaims blobs at fd close anyway.
-pub fn destroy_metadata_blob(
-    device: &impl ControlDevice,
-    blob: u64
-) {
-    if let Err(
-        error
-    ) = device.destroy_property_blob(
-        blob
-    ) {
-        warn!(
-            ?error,
-            blob,
-            "failed to destroy HDR metadata blob"
-        );
+pub fn destroy_metadata_blob(device: &impl ControlDevice, blob: u64) {
+    if let Err(error) = device.destroy_property_blob(blob) {
+        warn!(?error, blob, "failed to destroy HDR metadata blob");
     }
 }
 
@@ -801,12 +841,7 @@ mod tests {
 
     /// Base EDID block + one CTA-861 extension carrying an HDR static
     /// metadata data block (extended tag 0x06).
-    fn edid_with_hdr_block(
-        eotfs: u8,
-        max: u8,
-        favg: u8,
-        min: u8
-    ) -> Vec<u8> {
+    fn edid_with_hdr_block(eotfs: u8, max: u8, favg: u8, min: u8) -> Vec<u8> {
         let mut edid = vec![0u8; 256];
         // one extension block
         edid[126] = 1;
@@ -831,41 +866,14 @@ mod tests {
     #[test]
     fn parses_hdr_static_metadata() {
         // EOTF bits: SDR (0) + ST 2084 (2). Code 96 = 50 * 2^3 = 400 cd/m².
-        let edid = edid_with_hdr_block(
-            0b0000_0101,
-            96,
-            64,
-            255);
-        let hdr = parse_edid_hdr(
-            &edid
-        ).expect(
-            "HDR block should parse"
-        );
-        assert!(
-            hdr.supports_pq
-        );
-        assert!(
-            !hdr.supports_hlg
-        );
-        assert_eq!(
-            hdr.max_luminance,
-            Some(
-                400.0
-            )
-        );
-        assert_eq!(
-            hdr.max_frame_avg_luminance,
-            Some(
-                200.0
-            )
-        );
+        let edid = edid_with_hdr_block(0b0000_0101, 96, 64, 255);
+        let hdr = parse_edid_hdr(&edid).expect("HDR block should parse");
+        assert!(hdr.supports_pq);
+        assert!(!hdr.supports_hlg);
+        assert_eq!(hdr.max_luminance, Some(400.0));
+        assert_eq!(hdr.max_frame_avg_luminance, Some(200.0));
         // min code 255 => max * 1.0² / 100.
-        assert_eq!(
-            hdr.min_luminance,
-            Some(
-                4.0
-            )
-        );
+        assert_eq!(hdr.min_luminance, Some(4.0));
     }
 
     /// Laid out like a Samsung ATNA40CU05 OLED (eDP): no CTA-861 extension,
@@ -880,7 +888,9 @@ mod tests {
         ext.extend_from_slice(&[0x20, 0x00, 0x03, 0x4c, 0x83, 0x00]);
         // CTA-861 DisplayID Data Block: colorimetry (BT2020RGB), then HDR
         // static metadata with SDR + ST 2084, type 1, codes 116/96/2.
-        let cta = [0xe3, 0x05, 0x80, 0x00, 0xe6, 0x06, 0x05, 0x01, 0x74, 0x60, 0x02];
+        let cta = [
+            0xe3, 0x05, 0x80, 0x00, 0xe6, 0x06, 0x05, 0x01, 0x74, 0x60, 0x02,
+        ];
         ext.extend_from_slice(&[0x81, 0x00, cta.len() as u8]);
         ext.extend_from_slice(&cta);
         // Brightness Luminance Range: 0.0005 / 400 / 616 cd/m² as half floats.
@@ -894,7 +904,10 @@ mod tests {
         let max = hdr.max_luminance.expect("max luminance");
         assert!((max - 616.88).abs() < 0.01, "max {max}");
         assert_eq!(hdr.max_frame_avg_luminance, Some(400.0));
-        assert!(hdr.min_luminance.is_some_and(|min| min > 0.0 && min < 0.001));
+        assert!(
+            hdr.min_luminance
+                .is_some_and(|min| min > 0.0 && min < 0.001)
+        );
         assert_eq!(hdr.max_sdr_luminance, Some(400.0));
     }
 
@@ -918,69 +931,136 @@ mod tests {
     fn ignores_edid_without_hdr_block() {
         // Plain base block, no extensions.
         let edid = vec![0u8; 128];
-        assert_eq!(
-            parse_edid_hdr(
-                &edid
-            ),
-            None
-        );
+        assert_eq!(parse_edid_hdr(&edid), None);
         // CTA extension present but empty data block collection.
         let mut edid = vec![0u8; 256];
         edid[126] = 1;
         edid[128] = 0x02;
         edid[130] = 4;
-        assert_eq!(
-            parse_edid_hdr(
-                &edid
-            ),
-            None,
-        );
+        assert_eq!(parse_edid_hdr(&edid), None,);
     }
 
     #[test]
     fn zero_luminance_codes_mean_unknown() {
-        let edid = edid_with_hdr_block(
-            0b0000_0100,
-            0,
-            0,
-            0,
-        );
-        let hdr = parse_edid_hdr(
-            &edid
-        ).expect(
-            "HDR block should parse",
-        );
-        assert!(
-            hdr.supports_pq,
-        );
-        assert_eq!(
-            hdr.max_luminance,
-            None,
-        );
-        assert_eq!(
-            hdr.min_luminance,
-            None,
-        );
+        let edid = edid_with_hdr_block(0b0000_0100, 0, 0, 0);
+        let hdr = parse_edid_hdr(&edid).expect("HDR block should parse");
+        assert!(hdr.supports_pq,);
+        assert_eq!(hdr.max_luminance, None,);
+        assert_eq!(hdr.min_luminance, None,);
     }
 
     #[test]
     fn hdr_metadata_blob_matches_kernel_layout() {
         // The kernel copies sizeof(struct hdr_output_metadata) bytes; a
         // layout drift would corrupt the infoframe silently.
+        assert_eq!(std::mem::size_of::<HdrMetadataInfoframe>(), 26,);
+        assert_eq!(std::mem::size_of::<HdrOutputMetadata>(), 32,);
         assert_eq!(
-            std::mem::size_of::<HdrMetadataInfoframe>(),
-            26,
-        );
-        assert_eq!(
-            std::mem::size_of::<HdrOutputMetadata>(),
-            32,
-        );
-        assert_eq!(
-            std::mem::offset_of!(
-                HdrOutputMetadata,
-                hdmi_metadata_type1,
-            ),
+            std::mem::offset_of!(HdrOutputMetadata, hdmi_metadata_type1,),
             4,
         );
+    }
+
+    /// Base block of a Pixio PX278 Wave's EDID (HDMI): a monitor name
+    /// descriptor and a placeholder serial number of 1.
+    const PX278_WAVE_EDID: [u8; 128] = [
+        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x43, 0x0f, 0x00, 0x27, 0x01, 0x00, 0x00,
+        0x00, 0x04, 0x22, 0x01, 0x03, 0x80, 0x3c, 0x21, 0x78, 0x2a, 0x4a, 0xf5, 0xac, 0x51, 0x47,
+        0xa5, 0x25, 0x10, 0x50, 0x54, 0xa5, 0x6b, 0x80, 0x71, 0x40, 0x81, 0xc0, 0x81, 0x00, 0x81,
+        0x80, 0x95, 0x00, 0xa9, 0xc0, 0xb3, 0x00, 0x01, 0x01, 0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0,
+        0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x02, 0x3a, 0x80,
+        0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1e,
+        0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0x90, 0x1e, 0xfa, 0x3c, 0x00, 0x0a, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x50, 0x58, 0x32, 0x37, 0x38, 0x20, 0x57,
+        0x61, 0x76, 0x65, 0x0a, 0x20, 0x20, 0x01, 0x04,
+    ];
+
+    /// Base block of an AUO laptop panel's EDID (eDP): no name or serial
+    /// descriptor, and a serial number of 0.
+    const AUO_PANEL_EDID: [u8; 128] = [
+        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x06, 0xaf, 0xad, 0x60, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x21, 0x01, 0x04, 0xa5, 0x1e, 0x13, 0x78, 0x03, 0xc1, 0x45, 0xa8, 0x55, 0x48,
+        0x9d, 0x24, 0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x18, 0x86, 0x40, 0xa0, 0xb0, 0x08,
+        0x52, 0x70, 0x30, 0x20, 0x35, 0x00, 0x2d, 0xbc, 0x10, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00,
+        0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0x78, 0xe6, 0xe6, 0x46, 0x01, 0x0a, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfe, 0x00, 0x42, 0x31, 0x34, 0x30, 0x51, 0x41, 0x4e,
+        0x30, 0x38, 0x2e, 0x4b, 0x20, 0x0a, 0x01, 0xfe,
+    ];
+
+    /// `edid` with its checksum byte fixed, after a test changed it:
+    /// libdisplay-info rejects a base block whose checksum is off.
+    fn with_checksum(mut edid: [u8; 128]) -> [u8; 128] {
+        let sum = edid[..127]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        edid[127] = 0u8.wrapping_sub(sum);
+        edid
+    }
+
+    #[test]
+    fn parses_identity_with_a_monitor_name() {
+        let identity = parse_edid_identity(&PX278_WAVE_EDID).expect("identity should parse");
+        assert_eq!(identity.model, "PX278 Wave");
+        assert_eq!(identity.serial.as_deref(), Some("0x00000001"));
+    }
+
+    #[test]
+    fn identity_without_a_name_uses_the_product_code() {
+        assert_eq!(
+            parse_edid_identity(&AUO_PANEL_EDID),
+            Some(EdidIdentity {
+                make: "AU Optronics".into(),
+                model: "0x60AD".into(),
+                serial: None,
+            })
+        );
+    }
+
+    #[test]
+    fn an_unknown_manufacturer_keeps_its_pnp_id() {
+        let mut edid = PX278_WAVE_EDID;
+        // "XQX", which the PNP ID registry has not given out: three 5-bit
+        // letters, A = 1.
+        edid[8..10].copy_from_slice(&((24u16 << 10) | (17 << 5) | 24).to_be_bytes());
+        let identity = parse_edid_identity(&with_checksum(edid)).expect("identity should parse");
+        assert_eq!(identity.make, "XQX");
+    }
+
+    #[test]
+    fn identity_prefers_the_serial_string_descriptor() {
+        let mut edid = PX278_WAVE_EDID;
+        // Turn the range limits descriptor at byte 90 into a serial string.
+        edid[90 + 3] = 0xff;
+        edid[90 + 5..90 + 18].copy_from_slice(b"ABC123\n      ");
+        let identity = parse_edid_identity(&with_checksum(edid)).expect("identity should parse");
+        assert_eq!(identity.serial.as_deref(), Some("ABC123"));
+    }
+
+    #[test]
+    fn descriptor_text_carries_no_nul_or_control_code() {
+        // The name descriptor's text at byte 108 + 5, padded with NUL where
+        // the spec asks for a line feed and spaces.
+        let mut edid = PX278_WAVE_EDID;
+        edid[108 + 5..108 + 18].copy_from_slice(b"PX278 Wave\0\0\0");
+        let identity = parse_edid_identity(&with_checksum(edid)).expect("identity should parse");
+        assert_eq!(identity.model, "PX278 Wave");
+
+        edid[108 + 5..108 + 18].copy_from_slice(b"PX\x01278 Wave\n ");
+        let identity = parse_edid_identity(&with_checksum(edid)).expect("identity should parse");
+        assert_eq!(identity.model, "PX\\x01278 Wave");
+    }
+
+    #[test]
+    fn identity_needs_a_valid_base_block() {
+        let mut edid = PX278_WAVE_EDID;
+        edid[0] = 0x12;
+        assert_eq!(parse_edid_identity(&with_checksum(edid)), None);
+        assert_eq!(parse_edid_identity(&PX278_WAVE_EDID[..64]), None);
+        // A checksum that is off.
+        let mut edid = PX278_WAVE_EDID;
+        edid[127] ^= 1;
+        assert_eq!(parse_edid_identity(&edid), None);
     }
 }
